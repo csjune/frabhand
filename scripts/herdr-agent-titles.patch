@@ -1,0 +1,41 @@
+--- herdr-agent
++++ herdr-agent
+@@ -38,4 +38,30 @@
+
+
++def verified_import(folder, data):
++    source = folder.name[len('freehand-'):]
++    cwd = data.get('cwd')
++    if not valid(source) or data.get('id') != folder.name or not isinstance(cwd, str) or not Path(cwd).is_absolute():
++        return False
++    live = freehand_dir(source)
++    for parent in (live.parent, live.parent.parent / 'trash'):
++        original = parent / source
++        try:
++            if parent.is_symlink() or original.is_symlink():
++                return False
++            original.lstat()
++        except FileNotFoundError:
++            continue
++        except OSError:
++            return False
++        # A conflicting or invalid live record must not be bypassed using the trash.
++        path = original / 'session.json'
++        if path.is_symlink() or not path.is_file():
++            return False
++        saved = metadata(original)
++        return (saved.get('id') == source and saved.get('cwd') == cwd
++                and saved.get('title') == data['title'])
++    return False
++
++
+ def hand_title(app, folder, data):
+     # A plain CrabHand title may be the first line of private input, not a name.
+@@ -46,6 +72,5 @@
+             # Legacy imports have no source marker. Verify the name against the
+             # original metadata, never the first message or terminal contents.
+-            source = folder.name[len('freehand-'):]
+-            named = valid(source) and metadata(freehand_dir(source)).get('title') == data['title']
++            named = verified_import(folder, data)
+     text = clean(data.get('title')) if named else ''
+     return HAND[app] + ' · ' + (text or '새 세션 ' + folder.name[-6:])
