@@ -1,0 +1,53 @@
+{
+  "type": "function",
+  "name": "request_user_input",
+  "description": [
+    "Ask only when missing information or genuine ambiguity materially affects the outcome and cannot be resolved",
+    "by checking available context. Avoid routine confirmation. Ask one to three short, self-contained questions,",
+    "one decision per question. By default this returns immediately; continue",
+    "independent work. Any reply arrives as a new user message with the request ID. Set wait",
+    "to true if blocked: the tool then returns the answers instead. Options are suggestions;",
+    "free text is always available. Silence is not consent. Untouched asynchronous questions expire at turn end.",
+    "To wait for a pending group instead of asking again, send only its request_id and wait=true."
+  ],
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "wait": {
+        "type": "boolean",
+        "description": "Wait for the answers instead of continuing. Default false."
+      },
+      "request_id": {
+        "type": "string",
+        "description": "Only for waiting on an existing group. Omit when asking new questions."
+      },
+      "questions": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 3,
+        "items": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string",
+              "description": "The complete question."
+            },
+            "options": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Distinct, concise answers to this question. Do not add a free-text placeholder.",
+              "maxItems": 6
+            }
+          },
+          "required": [
+            "title"
+          ],
+          "additionalProperties": false
+        }
+      }
+    },
+    "additionalProperties": false
+  }
+}

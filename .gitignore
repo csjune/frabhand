@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+/build/
+dist/
+node_modules/
+.DS_Store
+
+# secrets and local tool state
+.env
+.env.*
+.claude/
+
+# Native Rust build output
+/target/

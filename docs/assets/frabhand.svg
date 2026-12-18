@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="128" height="128" role="img" aria-label="frabhand">
+  <title>frabhand</title>
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#50e3c2"/>
+      <stop offset=".5" stop-color="#5ab4ff"/>
+      <stop offset="1" stop-color="#a48bff"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="#101828"/>
+  <path fill="url(#ink)" d="M10 28V18H5v-5h5v-1a8 8 0 0 1 8-8h5v5h-5a3 3 0 0 0-3 3v1h6v5h-6v10Z"/>
+  <path fill="#a48bff" d="M18 23h9v5h-9z"/>
+</svg>

@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Frabhand profile settings",
+  "description": "Profile config.json. Session settings are copied when a session starts.",
+  "type": "object",
+  "properties": {
+    "$schema": {"type": "string"},
+    "provider": {"enum": ["openai-responses", "openai-chat", "anthropic", "copilot"]},
+    "model": {"type": "string", "description": "Model ID for new sessions."},
+    "api_base": {"type": "string", "pattern": "^https?://[^?#]+$"},
+    "api_key_env": {"type": "string", "description": "Environment variable name, never the credential itself."},
+    "auth": {"enum": ["auto", "chatgpt", "api_key", "google", "none"]},
+    "active_connection": {"type": "string"},
+    "connections": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"},
+          "config": {"type": "object"},
+          "models": {"$ref": "#/$defs/strings"}
+        }
+      }
+    },
+    "gateway": {
+      "type": ["object", "null"],
+      "properties": {
+        "api_base": {"type": "string"},
+        "anthropic_api_base": {"type": ["string", "null"]},
+        "api_key_env": {"type": ["string", "null"]},
+        "accounts": {"$ref": "#/$defs/map"},
+        "model_providers": {
+          "type": "object",
+          "description": "Exact model ID or prefix ending in *. Exact then longest prefix wins.",
+          "propertyNames": {
+            "minLength": 1, "maxLength": 1000,
+            "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f])(?=\\S)(?!.*\\s$)[^*]*[*]?$"
+          },
+          "additionalProperties": {"enum": ["openai-chat", "openai-responses", "anthropic"]}
+        }
+      }
+    },
+    "accounts": {"$ref": "#/$defs/map"},
+    "model_catalog_url": {"type": ["string", "null"], "description": "Empty string disables catalog downloads."},
+    "model_options": {
+      "description": "Per-model overrides keyed by model ID.",
+      "type": ["object", "null"],
+      "maxProperties": 200,
+      "propertyNames": {"pattern": "\\S", "maxLength": 1000},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "context_window": {"$ref": "#/$defs/tokens"},
+          "max_output_tokens": {"$ref": "#/$defs/tokens"},
+          "image_max_bytes": {"$ref": "#/$defs/image"},
+          "reasoning_effort": {"$ref": "#/$defs/effort"},
+          "service_tier": {"type": ["string", "null"], "pattern": "^\\S{1,100}$"},
+          "request_extra": {"type": ["object", "null"]}
+        }
+      }
+    },
+    "reasoning_effort": {"$ref": "#/$defs/effort"},
+    "reasoning_summary": {"type": ["string", "null"]},
+    "service_tier": {"type": ["string", "null"]},
+    "request_extra": {"type": ["object", "null"]},
+    "send_reasoning": {"description": "Provider-specific reasoning configuration."},
+    "keep_reasoning_items": {"type": "boolean"},
+    "parallel_tool_calls": {"type": "boolean"},
+    "prompt_cache_key": {"type": "boolean", "default": true},
+    "cache_instructions": {
+      "type": "boolean",
+      "description": "Astra instruction prefix. Omit for automatic use on direct OpenAI Responses calls only."
+    },
+    "cache_keepalive_s": {"type": "integer", "minimum": 0, "maximum": 299},
+    "cache_keepalive_max": {"$ref": "#/$defs/count"},
+    "stream": {"type": "boolean", "default": true},
+    "stream_idle_timeout_ms": {"$ref": "#/$defs/count"},
+    "stream_max_retries": {"$ref": "#/$defs/count", "default": 5},
+    "request_max_retries": {"$ref": "#/$defs/count", "default": 4},
+    "unbounded_connection_retries": {"type": "boolean"},
+    "retry_budget_s": {"type": ["number", "null"], "minimum": 0},
+    "auto_resume_usage_limit": {"type": "boolean", "default": true},
+    "max_turns": {"$ref": "#/$defs/count"},
+    "max_output_tokens": {"$ref": "#/$defs/count"},
+    "context_window": {"$ref": "#/$defs/count"},
+    "max_cost_usd": {"type": ["number", "null"], "minimum": 0},
+    "pricing_per_token": {"type": ["object", "null"]},
+    "compaction": {
+      "allOf": [{"$ref": "#/$defs/budget"}],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "model_overrides": {"type": "object", "additionalProperties": {"$ref": "#/$defs/budget"}}
+      },
+      "unevaluatedProperties": false
+    },
+    "image_max_bytes": {"$ref": "#/$defs/image"},
+    "tool_output_max_chars": {"$ref": "#/$defs/count"},
+    "bash_timeout_s": {"$ref": "#/$defs/count", "description": "Bash timeout on macOS and Linux."},
+    "shell_timeout_s": {"$ref": "#/$defs/count", "description": "PowerShell 7 timeout on Windows."},
+    "shell_environment_policy": {
+      "type": "object",
+      "properties": {
+        "inherit": {"type": ["string", "null"]},
+        "ignore_default_excludes": {"type": ["boolean", "null"]},
+        "exclude": {"$ref": "#/$defs/strings"},
+        "include_only": {"$ref": "#/$defs/strings"},
+        "set": {"type": "object"}
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "additionalProperties": {
+        "anyOf": [{"$ref": "#/$defs/command"}, {"type": "array", "items": {"$ref": "#/$defs/command"}}]
+      }
+    },
+    "mcp_servers": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "anyOf": [{"required": ["url"]}, {"required": ["command"]}],
+        "properties": {
+          "url": {"type": "string", "pattern": "^https?://"},
+          "command": {"type": "string"},
+          "args": {"$ref": "#/$defs/strings"},
+          "env": {"$ref": "#/$defs/map"},
+          "headers": {"$ref": "#/$defs/map"},
+          "cwd": {"type": "string"},
+          "persistent": {"type": "boolean"},
+          "oauth": {"type": "object"}
+        }
+      }
+    },
+    "projects": {"type": "object", "additionalProperties": {"enum": ["trusted", "untrusted"]}},
+    "project_aliases": {
+      "description": "Display names keyed by absolute session folder. Does not grant trust or move files.",
+      "type": "object",
+      "additionalProperties": {"type": "string", "maxLength": 80, "pattern": "^(?!.*[\\x00-\\x1f\\x7f-\\x9f]).*\\S"}
+    },
+    "additional_directories": {"type": "object", "additionalProperties": {"$ref": "#/$defs/strings"}},
+    "language": {"enum": ["en", "ko"]},
+    "theme": {"enum": ["auto", "light", "dark"]},
+    "mouse": {"type": "boolean"},
+    "editor_mode": {"enum": ["emacs", "vim"]},
+    "show_thinking": {"enum": ["titles", "full", "off"]},
+    "context_animation": {"enum": ["original", "fast", "minimal", "off"]},
+    "notify": {"enum": ["off", "bell", "system"]},
+    "prevent_sleep": {"enum": ["off", "working", "always"]},
+    "progress_updates": {"type": "boolean"},
+    "next_question": {"type": "boolean", "description": "Suggest a follow-up after a turn."},
+    "request_user_input": {
+      "type": "boolean", "default": true,
+      "description": "Allow structured questions from the next full-screen turn. Normal text remains available."
+    },
+    "mid_turn_steering": {"enum": [true, false, "on", "off", "auto", null]},
+    "session_titles": {"enum": ["auto", "off"]},
+    "auto_reload": {"type": "boolean", "description": "Reload a newer installed executable while idle."},
+    "osc_7501": {"type": "boolean", "description": "Force terminal status reporting on or off. Omit for detection."},
+    "status_line": {"anyOf": [{"type": "boolean"}, {"$ref": "#/$defs/command"}]},
+    "footer_command": {"$ref": "#/$defs/command"}
+  },
+  "$defs": {
+    "strings": {"type": "array", "items": {"type": "string"}},
+    "map": {"type": "object", "additionalProperties": {"type": "string"}},
+    "count": {"type": ["integer", "null"], "minimum": 0},
+    "tokens": {"type": ["integer", "null"], "minimum": 1, "maximum": 100000000},
+    "image": {"type": ["integer", "null"], "minimum": 1024, "maximum": 4000000},
+    "effort": {"enum": ["none", "low", "medium", "high", "xhigh", "max", "persistent", null]},
+    "command": {
+      "type": ["string", "object"],
+      "required": ["command"],
+      "properties": {
+        "command": {"type": "string"},
+        "timeout_s": {"type": "number"},
+        "refresh_s": {"type": "number"}
+      }
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "threshold_tokens": {"$ref": "#/$defs/count"},
+        "reserve_tokens": {"$ref": "#/$defs/count"},
+        "keep_recent_tokens": {"$ref": "#/$defs/count"}
+      }
+    }
+  }
+}
