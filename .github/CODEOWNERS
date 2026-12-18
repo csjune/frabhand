@@ -1,0 +1,9 @@
+# Model-facing and benchmark-sensitive runtime core
+/.gitmodules @csjune
+/FreeHand @csjune
+
+# CI, release pipelines, installers, and packaging supply chain
+/.github/ @csjune
+/scripts/install-frabhand.* @csjune
+/Cargo.toml @csjune
+/Cargo.lock @csjune

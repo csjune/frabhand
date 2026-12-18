@@ -1,0 +1,73 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      build_binaries:
+        description: Upload native binaries as CI artifacts
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    # Keep release checks independent of cancellable branch and pull request runs.
+    concurrency:
+      group: native-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: >-
+        ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Install current stable Rust
+        run: rustup update stable --no-self-update
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ci-${{ matrix.os }}
+      - name: Release checks
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run offline tests
+        if: runner.os != 'Windows'
+        run: cargo test --locked
+      - name: Check Windows compilation
+        if: runner.os == 'Windows'
+        run: cargo check --locked --all-targets
+      - name: Build distributable binary
+        if: inputs.build_binaries
+        run: cargo build --release --locked
+      - name: Upload native binary
+        if: inputs.build_binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frabhand-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            target/release/frabhand
+            target/release/frabhand.exe
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+          if-no-files-found: error
