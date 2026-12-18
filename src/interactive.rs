@@ -1,0 +1,738 @@
+//! Slash commands shared by line-based and full-screen interfaces. Session edits and exports
+//! live here so different input widgets do not acquire different command semantics.
+
+mod report;
+use anyhow::{Context, Result, ensure};
+use frabhand::{
+    agent::Agent,
+    config, context, mcp, models,
+    session::{self, Session},
+};
+pub(crate) use report::report;
+use serde_json::{Value, json};
+use std::{
+    env,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{io::AsyncWriteExt, process::Command};
+
+fn switch_session(agent: &mut Agent, next: Session) {
+    std::mem::replace(&mut agent.session, next).close_terminal();
+}
+
+pub fn text(item: &Value) -> String {
+    let content = &item["content"];
+    content.as_str().map(str::to_owned).unwrap_or_else(|| {
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<String>()
+    })
+}
+
+// Treat quotes only at the start of a path. A contraction like "don't" is not an
+// unterminated shell string and must not swallow the rest of a natural-language prompt.
+fn image_tokens(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        loop {
+            text = text.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '@' | '('));
+            let first = text.chars().next()?;
+            if matches!(first, '\'' | '"') {
+                text = &text[1..];
+                if let Some((word, tail)) = text.split_once(first) {
+                    text = tail;
+                    return Some(word);
+                }
+                continue;
+            }
+            let mut escaped = false;
+            let end = text
+                .find(|ch: char| {
+                    if std::mem::take(&mut escaped) {
+                        return false;
+                    }
+                    escaped = ch == '\\';
+                    ch.is_whitespace() && !matches!(ch, '\u{a0}' | '\u{202f}')
+                })
+                .unwrap_or(text.len());
+            let (word, tail) = text.split_at(end);
+            text = tail;
+            return Some(word.trim_end_matches([',', '.', ')', ':', ';', '!', '?']));
+        }
+    })
+}
+
+pub fn include_images(cwd: &Path, text: &str, images: &mut Vec<PathBuf>) {
+    for token in image_tokens(text) {
+        if !Path::new(token)
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png" | "jpeg" | "jpg" | "gif" | "webp"
+                )
+            })
+        {
+            continue;
+        }
+        let path = if let Some(relative) = token.strip_prefix("~/") {
+            env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(relative))
+                .unwrap_or_else(|| cwd.join(token))
+        } else {
+            cwd.join(token)
+        };
+        let path = if !path.is_file() && token.contains("\\ ") {
+            PathBuf::from(path.to_string_lossy().replace("\\ ", " "))
+        } else {
+            path
+        };
+        if path.is_file() && !images.contains(&path) {
+            images.push(path);
+        }
+    }
+}
+
+fn edit_settings(home: &Path, key: &str, value: Value) -> Result<()> {
+    config::edit_document(home, |data| {
+        data.insert(key.into(), value);
+        Ok(())
+    })
+}
+
+pub(crate) const ANIMATIONS: [&str; 4] = ["original", "fast", "minimal", "off"];
+
+pub(crate) fn preference(home: &Path, cmd: &str, arg: &str) -> Result<String> {
+    let (key, values, fallback): (_, &[&str], _) = match cmd {
+        "/context-animation" => ("context_animation", &ANIMATIONS, "original"),
+        "/language" => ("language", &["en", "ko"], "en"),
+        "/theme" => ("theme", &["auto", "light", "dark"], "auto"),
+        "/thinking" => ("show_thinking", &["titles", "full", "off"], "titles"),
+        "/mouse" | "/vim" => {
+            let mut on = false;
+            config::edit_document(home, |prefs| {
+                let current = if cmd == "/mouse" {
+                    prefs.get("mouse").and_then(Value::as_bool).unwrap_or(true)
+                } else {
+                    prefs.get("editor_mode").and_then(Value::as_str) == Some("vim")
+                };
+                on = match arg {
+                    "on" => true,
+                    "off" => false,
+                    _ => !current,
+                };
+                if cmd == "/mouse" {
+                    prefs.insert("mouse".into(), json!(on));
+                } else {
+                    prefs.insert(
+                        "editor_mode".into(),
+                        json!(if on { "vim" } else { "emacs" }),
+                    );
+                }
+                Ok(())
+            })?;
+            return Ok(match (cmd, on) {
+                ("/mouse", true) => "Mouse on: wheel scrolls, drag copies",
+                ("/mouse", false) => "Mouse off: terminal selection, PgUp/PgDn scroll",
+                (_, true) => "Vim keys on: Esc for normal mode, i to type",
+                (_, false) => "Vim keys off",
+            }
+            .into());
+        }
+        _ => anyhow::bail!("unknown preference"),
+    };
+    let value = if arg.is_empty() { fallback } else { arg };
+    ensure!(values.contains(&value), "use {cmd} {}", values.join("|"));
+    edit_settings(home, key, json!(value))?;
+    let label = match cmd {
+        "/language" => "Language",
+        "/theme" => "Theme",
+        "/context-animation" => "Context animation",
+        _ => "Thinking",
+    };
+    Ok(format!("{label}: {value}"))
+}
+
+pub(crate) fn copy_choices(items: &[Value], arg: &str) -> Result<Vec<(String, String)>> {
+    let (code, number) = match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [] => (false, "1"),
+        ["code"] => (true, "1"),
+        [number] => (false, *number),
+        ["code", number] => (true, *number),
+        _ => anyhow::bail!("use /copy [code] [N]"),
+    };
+    let index = number
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .context("use /copy [code] [N], counting from 1")?;
+    let answer = items
+        .iter()
+        .rev()
+        .filter(|item| item["role"] == "assistant")
+        .map(text)
+        .filter(|s| !s.is_empty())
+        .nth(index)
+        .context("no matching reply")?;
+    if !code {
+        return Ok(vec![(String::new(), answer)]);
+    }
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let mut blocks = Vec::new();
+    let mut lang = String::new();
+    let mut block = None;
+    for event in Parser::new(&answer) {
+        match event {
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(info))) => {
+                lang = info.split_whitespace().next().unwrap_or("text").to_owned();
+                block = Some(String::new())
+            }
+            Event::Text(s) => {
+                if let Some(block) = &mut block {
+                    block.push_str(&s);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(code) = block.take() {
+                    blocks.push((
+                        std::mem::take(&mut lang),
+                        code.trim_end_matches('\n').to_owned(),
+                    ));
+                }
+            }
+            _ => (),
+        }
+    }
+    ensure!(!blocks.is_empty(), "no code block in that reply");
+    Ok(blocks)
+}
+
+/// Take only visible text; an auxiliary request must not replay tools, hidden instructions or images.
+pub fn follow_up(agent: &Agent) -> impl std::future::Future<Output = Result<String>> + 'static {
+    let session = &agent.session;
+    let home = session.home().to_owned();
+    let cfg = session.config.clone();
+    let http = agent.http.clone();
+    let store = agent.store.clone();
+    let id = session.info.id.clone();
+    let done = session.info.status == "done";
+    let mut recent: Vec<_> = session
+        .items
+        .iter()
+        .rev()
+        .filter_map(|item| {
+            let role = item["role"].as_str()?;
+            if !matches!(role, "user" | "assistant") {
+                return None;
+            }
+            let content = text(item);
+            let body = if role == "user" {
+                frabhand::instructions::user_text(&content)
+            } else {
+                &content
+            };
+            let body = body.trim();
+            if body.is_empty() || body.starts_with("[harness]") {
+                return None;
+            }
+            Some(json!({"role":role,"text":body.chars().take(2000).collect::<String>()}))
+        })
+        .take(6)
+        .collect();
+    recent.reverse();
+    async move {
+        ensure!(
+            done && !recent.is_empty(),
+            "Finish a turn before requesting the next prompt."
+        );
+        let history = frabhand::suggestion::prompt(&recent, "suggestion");
+        let suggestion = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            frabhand::suggestion::complete(&home, cfg, &store, &http, "suggestion", &history, &id),
+        )
+        .await??;
+        let suggestion: String = suggestion.chars().filter(|c| !c.is_control()).collect();
+        let suggestion = suggestion.trim();
+        ensure!(
+            !suggestion.is_empty() && !suggestion.starts_with(['!', '/']),
+            "No next prompt available."
+        );
+        Ok(suggestion.to_owned())
+    }
+}
+
+pub async fn show_next(agent: &Agent) {
+    let enabled = config::document(agent.session.home())
+        .is_ok_and(|cfg| cfg.get("next_question") == Some(&json!(true)));
+    if !enabled {
+        return;
+    }
+    if let Ok(suggestion) = follow_up(agent).await {
+        println!("Next: {suggestion}");
+    }
+}
+
+pub(crate) fn switch_choice(
+    session: &mut Session,
+    cfg: config::Config,
+    overrides: &mut config::Settings,
+    model: bool,
+    effort: bool,
+) -> Result<()> {
+    let fitted = model && session.config.reasoning_effort != cfg.reasoning_effort;
+    session.switch_choice(cfg, model, effort)?;
+    // Explicit startup flags win over saved defaults on /new. Replace only flags the user supplied.
+    if model && overrides.model.is_some() {
+        overrides.model = Some(session.config.model.clone());
+    }
+    if (effort || fitted) && overrides.reasoning_effort.is_some() {
+        overrides
+            .reasoning_effort
+            .clone_from(&session.config.reasoning_effort);
+    }
+    Ok(())
+}
+
+// Line-mode consumers parse these two reports as JSON. Keep their existing schema even
+// when the full-screen interface renders a table or a short summary.
+pub async fn line_command(
+    agent: &mut Agent,
+    input: &str,
+    overrides: &mut config::Settings,
+) -> Result<Option<String>> {
+    if input.starts_with(char::is_whitespace) {
+        return Ok(None);
+    }
+    let name = input.split_whitespace().next();
+    if matches!(name, Some("/status" | "/usage")) {
+        let session = &agent.session;
+        let mut report = json!({
+            "model": session.config.model,
+            "provider": session.config.provider,
+            "reasoning_effort": session.config.reasoning_effort,
+            "context": context::info(session),
+            "usage": frabhand::usage::total(session)?,
+        });
+        if models::fast_enabled(session.home(), &session.config) {
+            report["fast"] = json!(true);
+        }
+        return Ok(Some(serde_json::to_string_pretty(&report)?));
+    }
+    command(agent, input, overrides).await
+}
+
+pub(crate) fn effort_label(home: &Path, cfg: &config::Config, fallback: &str) -> String {
+    let level = cfg.reasoning_effort.as_deref().unwrap_or(fallback);
+    if models::fast_enabled(home, cfg) {
+        format!("{level} fast")
+    } else {
+        level.to_owned()
+    }
+}
+
+pub(crate) fn fast_command(
+    home: &Path,
+    cfg: &config::Config,
+    arg: &str,
+) -> Result<(Option<config::Config>, &'static str)> {
+    let current = cfg.responses_service_tier(true) == Some("priority");
+    let target = match arg {
+        "" => Some(!current),
+        "on" => Some(true),
+        "off" => Some(false),
+        "status" => None,
+        _ => anyhow::bail!("Use /fast [on|off|status]"),
+    };
+    // Always allow a previously enabled session to opt out, even after sign-out.
+    if !(target == Some(false) && cfg.chatgpt_fast == Some(true)) {
+        models::check_fast(home, cfg)?;
+    }
+    let change = target.filter(|&on| on != current).map(|on| {
+        let mut next = cfg.clone();
+        next.chatgpt_fast = Some(on);
+        next
+    });
+    let message = if target.unwrap_or(current) {
+        "Fast: on · increased usage"
+    } else {
+        "Fast: off"
+    };
+    Ok((change, message))
+}
+
+pub async fn command(
+    agent: &mut Agent,
+    input: &str,
+    overrides: &mut config::Settings,
+) -> Result<Option<String>> {
+    let (command, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    let arg = arg.trim();
+    let cwd = agent.session.info.cwd.clone();
+    let home = agent.session.home().to_owned();
+    let message = match command {
+        "/fast" => {
+            let (change, message) = fast_command(&home, &agent.session.config, arg)?;
+            if let Some(config) = change {
+                agent.session.switch_config(config)?;
+            }
+            message.into()
+        }
+        "/next" => match arg {
+            "" => format!("Next: {}", follow_up(agent).await?),
+            "on" | "off" => {
+                config::edit_document(&home, |settings| {
+                    settings.insert("next_question".into(), json!(arg == "on"));
+                    Ok(())
+                })?;
+                format!("Next prompt: {arg}")
+            }
+            "status" => {
+                if config::document(&home)?.get("next_question") == Some(&json!(true)) {
+                    "Next prompt: on".into()
+                } else {
+                    "Next prompt: off".into()
+                }
+            }
+            _ => anyhow::bail!("Use /next [on|off|status]"),
+        },
+        "/auto-reset" => crate::codex_reset::command(&home, arg).await?,
+        "/login" | "/logout" => crate::terminal_auth::command(agent, command, arg).await?,
+        "/model" => {
+            if arg.is_empty() {
+                let (found, saved) =
+                    models::offered(&home, &agent.http, &agent.store, &agent.session.config)
+                        .await?;
+                let list = found
+                    .iter()
+                    .take(if saved { found.len() } else { 40 })
+                    .filter_map(|row| row["slug"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "{}\n\nUse /model NAME to change models.\n{list}",
+                    agent.session.config.model
+                )
+            } else {
+                let cfg = models::selection(&home, agent.session.config.clone(), Some(arg), None)?;
+                let before = effort_label(&home, &agent.session.config, "default");
+                let after = effort_label(&home, &cfg, "default");
+                switch_choice(&mut agent.session, cfg, overrides, true, false)?;
+                let mut notice = format!("Model: {arg}");
+                if before != after {
+                    notice.push_str(&format!(" · effort {before} → {after}"));
+                }
+                notice
+            }
+        }
+        "/connection" => {
+            if arg.is_empty() {
+                let rows = frabhand::connections::list(&home)?
+                    .into_iter()
+                    .map(|(id, name)| format!("{id}\t{name}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("Use /connection ID to change the connection.\n{rows}")
+            } else {
+                let mut cfg =
+                    frabhand::connections::pick(&home, arg, agent.session.config.trusted)?;
+                models::fit_effort(&home, &mut cfg);
+                if cfg.context_window.is_none() {
+                    cfg.context_window = models::catalog_window(&home, &cfg);
+                }
+                let model = cfg.model.clone();
+                agent.session.switch_config(cfg)?;
+                format!("Connection: {arg} · {model}")
+            }
+        }
+        "/effort" => {
+            if arg.is_empty() {
+                format!(
+                    "Effort: {} · Available: {}",
+                    effort_label(&home, &agent.session.config, "none"),
+                    models::efforts(&home, &agent.session.config).join(", ")
+                )
+            } else {
+                let arg = match arg {
+                    "off" => "none",
+                    "on" if models::efforts(&home, &agent.session.config) == ["none", "high"] => {
+                        "high"
+                    }
+                    _ => arg,
+                };
+                models::check_effort(&home, &agent.session.config, arg)?;
+                let mut cfg = agent.session.config.clone();
+                cfg.reasoning_effort = Some(arg.into());
+                switch_choice(&mut agent.session, cfg, overrides, false, true)?;
+                format!(
+                    "Effort: {}",
+                    effort_label(&home, &agent.session.config, "none")
+                )
+            }
+        }
+        "/status" | "/usage" => report(
+            command,
+            &home,
+            &agent.session.dir,
+            &agent.session.info,
+            &agent.session.config,
+            &agent.store,
+            (
+                context::info(&agent.session)["estimated_input_tokens"].as_u64(),
+                agent.session.context_window(),
+            ),
+        )?,
+        "/rename" => {
+            ensure!(!arg.is_empty(), "use /rename TITLE");
+            agent.session.rename(arg)?;
+            format!("Renamed to {arg}")
+        }
+        "/new" | "/clear" => {
+            let cfg = frabhand::config::Config::new(
+                frabhand::config::settings(&home)?,
+                overrides.clone(),
+                agent.session.config.trusted,
+            )?
+            .interactive(true);
+            let cfg = models::selection(&home, cfg, None, overrides.reasoning_effort.as_deref())?;
+            switch_session(agent, Session::create_terminal(&home, cwd, cfg)?);
+            format!("New session {}", agent.session.info.id)
+        }
+        "/fork" | "/branch" => {
+            let fork = agent.session.fork_at(agent.session.items.len())?;
+            switch_session(agent, fork);
+            format!("Forked as {}", agent.session.info.id)
+        }
+        "/trash" => {
+            ensure!(arg.is_empty(), "use /trash or frabhand sessions restore ID");
+            let rows = session::trash_list(&home)?;
+            if rows.is_empty() {
+                "Trash is empty".into()
+            } else {
+                let mut list = String::from("Restore with: frabhand sessions restore ID");
+                for row in rows {
+                    let title = row.title.as_deref().unwrap_or("(untitled)");
+                    list.push_str(&format!("\n{}\t{title}", row.id));
+                }
+                list
+            }
+        }
+        "/resume" => {
+            if arg.is_empty() {
+                session::resumable(&home, Some(&cwd))?
+                    .iter()
+                    .filter(|row| row.id != agent.session.info.id)
+                    .take(40)
+                    .map(|row| format!("{}\t{}", row.id, row.title.as_deref().unwrap_or_default()))
+                    .chain(
+                        crate::import::choices(&home, Some(&cwd))
+                            .into_iter()
+                            .take(40),
+                    )
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else if let Some(id) = arg.strip_prefix(crate::import::PREFIX) {
+                let (session, notice) =
+                    crate::import::open(&home, id, agent.session.config.clone())?;
+                switch_session(agent, session);
+                notice
+            } else {
+                let row = session::find(&home, &cwd, Some(arg))?;
+                if row.id != agent.session.info.id {
+                    switch_session(agent, Session::open(&home, row)?);
+                }
+                let mut notice = format!("Opened {}", agent.session.info.id);
+                if agent.session.info.id.starts_with("freehand-") {
+                    notice.push_str(&format!(
+                        " · {} · {}",
+                        agent.session.config.model,
+                        frabhand::freehand::connection(&agent.session.config)
+                    ));
+                }
+                notice
+            }
+        }
+        "/context" => {
+            let spec = env::var("VISUAL")
+                .or_else(|_| env::var("EDITOR"))
+                .unwrap_or_else(|_| "vi".into());
+            let parts = shlex::split(&spec).context("configure VISUAL or EDITOR")?;
+            let (editor, parts) = parts.split_first().context("configure VISUAL or EDITOR")?;
+            let status = Command::new(editor)
+                .args(parts)
+                .arg(agent.session.dir.join("transcript.json"))
+                .status()
+                .await?;
+            ensure!(status.success(), "editor exited with {status}");
+            let before = agent.session.items.len();
+            agent.session.reload_items()?;
+            let after = agent.session.items.len();
+            format!("Reloaded transcript · {before} → {after} items")
+        }
+        "/mcp" => {
+            let servers = mcp::servers(&home)?;
+            if arg.is_empty() {
+                servers.keys().cloned().collect::<Vec<_>>().join("\n")
+            } else {
+                crate::mcp_cli::server_tools(&home, agent.http.clone(), arg)
+                    .await?
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "/language" | "/thinking" | "/theme" | "/mouse" | "/vim" | "/context-animation" => {
+            preference(&home, command, arg)?
+        }
+        "/copy" => {
+            clipboard(&copy_choices(&agent.session.replay_items()?, arg)?[0].1).await?;
+            "Copied to the clipboard.".into()
+        }
+        "/export" => {
+            let path = if arg.is_empty() {
+                cwd.join(format!("freehand-{}.html", agent.session.info.id))
+            } else if let Some(relative) = arg.strip_prefix("~/") {
+                match env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+                    Some(home) => PathBuf::from(home).join(relative),
+                    None => cwd.join(arg),
+                }
+            } else {
+                cwd.join(arg)
+            };
+            let markdown = path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+            });
+            let export = crate::export::render(&agent.session, !markdown)?;
+            session::write_atomic(&path, export.as_bytes())?;
+            format!("Exported {}", path.display())
+        }
+        _ if input.starts_with('!') => {
+            let (shell, share) = input
+                .strip_prefix("!!")
+                .map_or((&input[1..], true), |shell| (shell, false));
+            ensure!(!shell.trim().is_empty(), "enter a shell command after !");
+            return agent.shell(shell.trim(), share).await.map(Some);
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(message))
+}
+
+pub(crate) async fn clipboard(text: &str) -> Result<()> {
+    let choices: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if cfg!(windows) {
+        &[(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+            ],
+        )]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("clip.exe", &[]),
+        ]
+    };
+    // With SSH the receiving terminal, not the remote desktop, owns the clipboard.
+    let remote = env::var_os("SSH_CONNECTION").is_some_and(|v| !v.is_empty());
+    for (command, args) in if remote { &[][..] } else { choices } {
+        let Ok(mut child) = Command::new(OsStr::new(command))
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        else {
+            continue;
+        };
+        let copy = async {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(text.as_bytes()).await?;
+            }
+            child.wait().await
+        };
+        if matches!(tokio::time::timeout(std::time::Duration::from_secs(2), copy).await,
+            Ok(Ok(status)) if status.success())
+        {
+            return Ok(());
+        }
+    }
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::io::{IsTerminal, Write};
+    let mut out = std::io::stdout().lock();
+    ensure!(out.is_terminal(), "clipboard command is unavailable");
+    write!(out, "\x1b]52;c;{}\x07", STANDARD.encode(text))?;
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_names_survive_prose_quotes_and_escaped_spaces() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        let files = ["a.png", "two words.jpg", "a b.gif", "c.WEBP"];
+        for file in files {
+            std::fs::write(cwd.join(file), b"placeholder").unwrap();
+        }
+        let mut images = Vec::new();
+        let text = r#"Don't miss @a.png, "two words.jpg" and a\ b.gif or ('c.WEBP') ./a.png!"#;
+        include_images(cwd, text, &mut images);
+        assert_eq!(images, files.map(|name| cwd.join(name)));
+    }
+
+    #[test]
+    fn terminal_preferences_toggle_or_set_explicitly_without_losing_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        preference(home, "/mouse", "").unwrap();
+        assert_eq!(config::document(home).unwrap()["mouse"], false);
+        for _ in 0..2 {
+            preference(home, "/mouse", "on").unwrap();
+            preference(home, "/vim", "on").unwrap();
+        }
+        preference(home, "/theme", "light").unwrap();
+        preference(home, "/thinking", "full").unwrap();
+        for mode in ANIMATIONS {
+            preference(home, "/context-animation", mode).unwrap();
+            assert_eq!(config::document(home).unwrap()["context_animation"], mode);
+        }
+        assert!(preference(home, "/context-animation", "invalid").is_err());
+        assert_eq!(config::document(home).unwrap()["context_animation"], "off");
+        assert!(preference(home, "/thinking", "invalid").is_err());
+        let prefs = config::document(home).unwrap();
+        assert_eq!(prefs["mouse"], true);
+        assert_eq!(prefs["editor_mode"], "vim");
+        assert_eq!(prefs["theme"], "light");
+        assert_eq!(prefs["show_thinking"], "full");
+        preference(home, "/vim", "off").unwrap();
+        assert_eq!(config::document(home).unwrap()["editor_mode"], "emacs");
+    }
+
+    #[test]
+    fn copy_code_accepts_a_reply_number_and_rejects_missing_blocks() {
+        let items = [
+            json!({"role":"assistant","content":"~~~rs\ncode\n~~~"}),
+            json!({"role":"user","content":"ignore"}),
+            json!({"role":"assistant","content":"last"}),
+        ];
+        assert_eq!(copy_choices(&items, "code 2").unwrap()[0].1.trim(), "code");
+        assert!(copy_choices(&items, "code").is_err());
+        assert!(copy_choices(&items, "0").is_err());
+        assert_eq!(copy_choices(&items, "").unwrap()[0].1, "last");
+    }
+}

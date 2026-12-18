@@ -1,0 +1,164 @@
+name: frabhand release
+
+on:
+  push:
+    tags: ['frabhand-v*']
+  workflow_dispatch: # Build a downloadable bundle without publishing.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frabhand-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      tested_sha: ${{ steps.ci.outputs.tested_sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: manifest
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "frabhand") | .version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "frabhand-v$version" ]]; then
+            echo "Expected tag frabhand-v$version for Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Look for successful push checks on this exact commit
+        id: ci
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/rust-ci.yml/runs"
+          filter="event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1"
+          if tested=$(gh api "$runs?$filter" --jq '.workflow_runs[0] | select(.conclusion == "success") | .head_sha') &&
+             [[ "$tested" == "$GITHUB_SHA" ]]; then
+            echo "Reusing successful main push checks for $tested"
+            echo "tested_sha=$tested" >> "$GITHUB_OUTPUT"
+          fi
+
+  checks:
+    needs: version
+    if: github.event_name != 'workflow_dispatch' || needs.version.outputs.tested_sha != github.sha
+    uses: ./.github/workflows/rust-ci.yml
+
+  package:
+    needs: version
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            platform: macos-aarch64
+            target: aarch64-apple-darwin
+          - os: windows-2025
+            platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: release-${{ matrix.target }}
+      - name: Build native executable
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package and smoke-test the archived executable
+        run: >-
+          python .github/scripts/frabhand_release.py package
+          ${{ matrix.platform }} ${{ matrix.target }} ${{ needs.version.outputs.version }}
+      - name: Test Unix installation and update offline
+        if: runner.os != 'Windows'
+        run: sh tests/frabhand_install.sh dist/frabhand-${{ matrix.platform }}.tar.gz
+      - name: Test Windows installation and update offline
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tests/frabhand_install.ps1 -Archive dist/frabhand-windows-x86_64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: archive-${{ matrix.platform }}
+          path: dist/frabhand-*
+          compression-level: 0
+          if-no-files-found: error
+
+  bundle:
+    needs: [version, checks, package]
+    # A skipped check is valid only for an already tested manual preview, never for a tag push.
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.package.result == 'success' &&
+      (needs.checks.result == 'success' ||
+       (needs.checks.result == 'skipped' && github.event_name == 'workflow_dispatch' &&
+        needs.version.outputs.tested_sha == github.sha))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Require all release archives and generate SHA256SUMS
+        run: python3 .github/scripts/frabhand_release.py checksums
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frabhand-release
+          path: dist/
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: bundle
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: frabhand-release
+          path: dist
+      - name: Publish the verified release bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --check --strict SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "frabhand ${GITHUB_REF_NAME#frabhand-}" --generate-notes frabhand-* SHA256SUMS

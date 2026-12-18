@@ -1,0 +1,293 @@
+//! Unix proxy for persistent stdio MCP servers. Give separate CLI invocations access to the
+//! same child without changing the one-shot HTTP or stdio clients.
+
+use anyhow::{Context, Result, bail, ensure};
+use frabhand::{
+    mcp::{Connection, RequestError, Spec},
+    session, wire,
+};
+use reqwest::Client;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+    time::{Instant, sleep, timeout},
+};
+
+const IDLE: Duration = Duration::from_secs(300);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn socket(home: &Path, name: &str, spec: &Spec) -> Result<PathBuf> {
+    let root = home.join("mcp");
+    session::private_dir(&root)?;
+    let meta = fs::symlink_metadata(&root)?;
+    // SAFETY: geteuid takes no arguments.
+    ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "the Rust MCP socket directory must be private and owned by the current user"
+    );
+    let fields = json!([name, spec, frabhand::mcp::expanded_env(spec)]);
+    let hash = Sha256::digest(serde_json::to_vec(&fields)?);
+    let short: String = hash[..8].iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(root.canonicalize()?.join(format!("{short}.sock")))
+}
+
+pub struct Proxy {
+    socket: PathBuf,
+    deadline: Duration,
+}
+
+impl Proxy {
+    pub async fn start(home: &Path, name: &str, spec: &Spec, deadline: Duration) -> Result<Self> {
+        let socket = socket(home, name, spec)?;
+        let this = Self { socket, deadline };
+        match this.ping().await {
+            Ok(()) => return Ok(this),
+            Err(e)
+                if this.socket.exists()
+                    && !matches!(
+                        e.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+                        Some(std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound)
+                    ) =>
+            {
+                return Err(e);
+            }
+            Err(_) => (),
+        }
+        let mut child = Command::new(env::current_exe()?)
+            .args(["mcp", "_daemon", name])
+            .env("FRABHAND_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn_detached()?;
+        let start = Instant::now();
+        let limit = deadline.min(Duration::from_secs(15));
+        while start.elapsed() < limit {
+            if this.ping().await.is_ok() {
+                return Ok(this);
+            }
+            if child.try_wait()?.is_some_and(|status| !status.success()) {
+                break;
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+        bail!("the persistent MCP server did not start; check its command and socket directory")
+    }
+
+    async fn ping(&self) -> Result<()> {
+        timeout(
+            self.deadline.min(Duration::from_secs(2)),
+            request(&self.socket, &json!({"op":"ping"})),
+        )
+        .await
+        .context("persistent MCP server is busy or did not answer")??;
+        Ok(())
+    }
+
+    async fn send(&self, mut value: Value) -> Result<Value> {
+        value["timeout"] = json!(self.deadline.as_secs_f64());
+        let extra = Duration::from_secs(1);
+        timeout(
+            self.deadline.saturating_add(extra),
+            request(&self.socket, &value),
+        )
+        .await
+        .context("persistent MCP server did not answer in time")?
+    }
+
+    pub async fn tools(&self) -> Result<Vec<Value>> {
+        serde_json::from_value(self.send(json!({"op":"tools"})).await?)
+            .context("invalid MCP tools reply")
+    }
+
+    pub async fn call(&self, tool: &str, arguments: Map<String, Value>) -> Result<Value> {
+        self.send(json!({"op":"call", "tool":tool, "arguments":arguments}))
+            .await
+    }
+}
+
+trait Detach {
+    fn spawn_detached(&mut self) -> std::io::Result<std::process::Child>;
+}
+
+impl Detach for Command {
+    fn spawn_detached(&mut self) -> std::io::Result<std::process::Child> {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the callback only calls the async-signal-safe setsid and reads errno on failure.
+        unsafe {
+            self.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        self.spawn()
+    }
+}
+
+pub(crate) async fn exchange(stream: &mut UnixStream, value: &Value) -> Result<()> {
+    let mut data = serde_json::to_vec(value)?;
+    ensure!(
+        data.len() <= wire::MAX_MESSAGE,
+        "persistent MCP message exceeds 16 MiB"
+    );
+    data.push(b'\n');
+    stream.write_all(&data).await?;
+    Ok(())
+}
+
+pub(crate) async fn receive(stream: &mut UnixStream) -> Result<Value> {
+    let mut data = Vec::new();
+    ensure!(
+        wire::line(&mut BufReader::new(stream), &mut data).await?,
+        "persistent MCP server closed without an answer"
+    );
+    Ok(serde_json::from_slice(&data)?)
+}
+
+pub(crate) async fn request(path: &Path, value: &Value) -> Result<Value> {
+    let mut stream = UnixStream::connect(path).await?;
+    exchange(&mut stream, value).await?;
+    let reply = receive(&mut stream).await?;
+    if let Some(error) = reply["error"].as_str() {
+        bail!("{error}");
+    }
+    reply
+        .get("result")
+        .cloned()
+        .context("invalid persistent MCP reply")
+}
+
+pub async fn stop(home: &Path, name: &str, spec: &Spec) {
+    if let Ok(path) = socket(home, name, spec) {
+        let _ = timeout(
+            Duration::from_secs(2),
+            request(&path, &json!({"op":"stop"})),
+        )
+        .await;
+    }
+}
+
+struct Unlink {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Unlink {
+    fn new(path: PathBuf) -> std::io::Result<Self> {
+        let meta = fs::symlink_metadata(&path)?;
+        Ok(Self {
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
+impl Drop for Unlink {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.dev() == self.dev && meta.ino() == self.ino)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub async fn serve(home: &Path, name: &str, mut spec: Spec, http: Client) -> Result<()> {
+    ensure!(
+        spec.persistent && spec.url.is_none(),
+        "MCP daemon requires a persistent stdio server"
+    );
+    let socket = socket(home, name, &spec)?;
+    let lock = session::private_file(&socket.with_extension("lock"), false)?;
+    match fs2::FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => (),
+        Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            return Ok(());
+        }
+        Err(err) => return Err(err).context("lock the persistent MCP socket"),
+    }
+    if socket.exists() {
+        fs::remove_file(&socket)?;
+    }
+    let listener = UnixListener::bind(&socket)?;
+    let _unlink = Unlink::new(socket.clone())?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    spec.persistent = false;
+    let mut conn = Connection::open(http, spec, DEFAULT_TIMEOUT).await?;
+    loop {
+        let (mut stream, _) = tokio::select! {
+            biased;
+            exited = conn.wait_for_stdio_exit() => {
+                exited?;
+                break;
+            }
+            connection = timeout(IDLE, listener.accept()) => match connection {
+                Ok(stream) => stream?,
+                Err(_) => break,
+            }
+        };
+        let Ok(Ok(request)) = timeout(Duration::from_secs(2), receive(&mut stream)).await else {
+            continue;
+        };
+        let deadline = request["timeout"]
+            .as_f64()
+            .and_then(|v| Duration::try_from_secs_f64(v).ok())
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_TIMEOUT);
+        conn.set_timeout(deadline);
+        let operation = request["op"].as_str();
+        let result = match operation {
+            Some("ping" | "stop") => Ok(json!(true)),
+            Some("tools") => conn.tools().await.map(|tools| json!(tools)),
+            Some("call") => match (request["tool"].as_str(), request["arguments"].as_object()) {
+                (Some(tool), Some(args)) => conn.call(tool, args.clone()).await,
+                _ => Err(anyhow::anyhow!("invalid persistent MCP call")),
+            },
+            _ => Err(anyhow::anyhow!("unknown persistent MCP operation")),
+        };
+        let broken = result.as_ref().is_err_and(|err| !err.is::<RequestError>());
+        let reply = match result {
+            Ok(result) => json!({"result":result}),
+            Err(error) => json!({"error":error.to_string()}),
+        };
+        let _ = timeout(Duration::from_secs(2), exchange(&mut stream, &reply)).await;
+        if broken || operation == Some("stop") {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_leaves_a_file_that_replaced_the_socket() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("server.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let cleanup = Unlink::new(path.clone()).unwrap();
+        let replacement = folder.path().join("replacement");
+        fs::write(&replacement, "keep me").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        drop(cleanup);
+        drop(listener);
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep me");
+    }
+}
