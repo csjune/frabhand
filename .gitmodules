@@ -1,0 +1,3 @@
+[submodule "FreeHand"]
+	path = FreeHand
+	url = https://github.com/microsoft/FreeHand.git

@@ -1,0 +1,75 @@
+[package]
+name = "frabhand"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+description = "An independent Rust reimplementation of Microsoft's Freehand agent harness"
+repository = "https://github.com/csjune/frabhand"
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3.7", default-features = false }
+base64 = "0.23"
+bytes = "1"
+clap = { version = "4.5", features = ["derive"] }
+# Level-triggered Unix input keeps a simultaneous resize from swallowing the next key until more input arrives.
+crossterm = { version = "0.29", default-features = false, features = [
+    "events", "bracketed-paste", "windows", "use-dev-tty",
+] }
+data-encoding = "2"
+flate2 = "1"
+fs2 = "0.4"
+futures-util = { version = "0.3", features = ["sink"] }
+httpdate = "1"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jiff = "1.1"
+libc = "0.2"
+memchr = "2"
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui-core = { version = "0.1.2", features = ["std"] }
+ratatui-crossterm = { version = "0.1.2", default-features = false, features = ["crossterm_0_29"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "syntax"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls", "form", "json", "query", "stream",
+] }
+ring = "0.17"
+rpassword = "8"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+sha2 = "0.11"
+shlex = "2"
+sse-stream = "0.3"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+tempfile = "3"
+textwrap = { version = "0.16.4", default-features = false }
+tokio = { version = "1", features = [
+    "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time",
+] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+unicode-segmentation = "1.13.3"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "3.1"
+webpki-roots = "1"
+# Fixed-size control strings even when a tool streams an unterminated OSC.
+vte = { version = "0.15", default-features = false }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "tokio"] }
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+# Decode input before adjacent legacy Esc presses are collapsed into a single event.
+terminput = "0.5.16"
+terminput-crossterm = "0.4.12"
+
+[target.'cfg(unix)'.dev-dependencies]
+vt100 = { version = "0.18.1", default-features = false }
+
+[profile.release]
+strip = "symbols"
