@@ -19,7 +19,7 @@ flate2 = "1"
 fs2 = "0.4"
 futures-util = "0.3"
 httpdate = "1"
-image = { version = "=0.25.9", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libc = "0.2"
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
