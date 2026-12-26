@@ -1,3 +1,6 @@
 [submodule "FreeHand"]
 	path = FreeHand
 	url = https://github.com/microsoft/FreeHand.git
+[submodule "CrabHand"]
+	path = CrabHand
+	url = https://github.com/Sesame-Oil/CrabHand.git

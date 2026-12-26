@@ -6,7 +6,7 @@ do the same.
 ## Commands
 
 ```bash
-git submodule update --init --recursive            # pinned Microsoft Freehand sources
+git submodule update --init --recursive            # pinned Microsoft Freehand and CrabHand sources
 rustup update stable
 cargo fmt --all -- --check
 cargo test --locked --test cli <name>
@@ -31,6 +31,7 @@ import agent, providers, auth, shellenv, wsclient, calltrace"
 - `src/` and `tests/`: native frabhand crate and offline integration tests.
 - `FreeHand/`: pinned Microsoft submodule. Do not edit or push it. All `src/freehand/` paths below
   are relative to this submodule, not the frabhand root.
+- `CrabHand/`: pinned `Sesame-Oil/CrabHand` reference submodule. Do not edit or push it.
 - `src/freehand/runtime/`: the agent loop and providers. Standard library only, and it must import on Python 3.9,
   because it is copied into benchmark containers. Do not add a dependency or 3.10+ syntax here
   (`from __future__ import annotations` is what makes the type hints work).
