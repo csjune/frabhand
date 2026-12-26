@@ -119,16 +119,13 @@ pub fn is_remote_windows_path(path: &Path) -> bool {
 /// Compare two paths treating Windows `\\?\` verbatim prefixes as equivalent to their normal form
 /// so sessions and config saved before verbatim stripping continue to match.
 pub fn paths_match(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
-        strip_verbatim(a.to_owned()) == strip_verbatim(b.to_owned())
+        a == b || strip_verbatim(a.to_owned()) == strip_verbatim(b.to_owned())
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 
