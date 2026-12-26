@@ -52,13 +52,10 @@ fn local(cwd: &Path, dir: &Path, raw: &str, limit: usize) -> Result<Vec<u8>> {
     };
     #[cfg(windows)]
     ensure!(
-        !path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .starts_with("\\\\"),
+        !crate::platform::is_remote_windows_path(&path),
         "not a local path"
     );
-    let path = cwd.join(path).canonicalize()?;
+    let path = crate::platform::canonicalize(&cwd.join(path))?;
     let images = dir.join("images");
     let mut roots = vec![cwd.to_owned(), std::env::temp_dir()];
     #[cfg(unix)]
@@ -67,9 +64,9 @@ fn local(cwd: &Path, dir: &Path, raw: &str, limit: usize) -> Result<Vec<u8>> {
         roots.push(images);
     }
     ensure!(
-        roots
-            .iter()
-            .any(|root| root.canonicalize().is_ok_and(|base| path.starts_with(base))),
+        roots.iter().any(
+            |root| crate::platform::canonicalize(root).is_ok_and(|base| path.starts_with(base))
+        ),
         "image outside the working, attachment and temporary directories"
     );
     read(&path, limit.min(INPUT_MAX))

@@ -536,7 +536,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
     }
     let base = config::home()?;
     let home = data_home::profile(&base, args.profile.as_deref())?;
-    let cwd = env::current_dir()?.canonicalize()?;
+    let cwd = frabhand::platform::canonicalize(&env::current_dir()?)?;
     let mut overrides = Settings {
         provider: args.provider,
         api_base: args.api_base.clone(),
@@ -671,14 +671,16 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
                 store.save_key(services::get(&service)?.key, None).await?;
             }
         }
-        Some(Action::Acp) => acp::serve(home, overrides, args.trust_project, store, http).await?,
+        Some(Action::Acp) => {
+            Box::pin(acp::serve(home, overrides, args.trust_project, store, http)).await?
+        }
         Some(Action::Skills) => show_skills(
             &home,
             &cwd,
             args.trust_project || config::project_trusted(&home, &cwd)?,
         ),
         Some(Action::Mcp { action }) => {
-            if !mcp_cli::run(&home, http, action).await? {
+            if !Box::pin(mcp_cli::run(&home, http, action)).await? {
                 return Ok(ExitCode::FAILURE);
             }
         }
@@ -767,7 +769,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
             cfg.auto_resume_usage_limit = false;
             cfg.runtime.compaction = None;
             cfg.max_turns = Some(4);
-            maintenance::check(&home, cfg, store, http).await?;
+            Box::pin(maintenance::check(&home, cfg, store, http)).await?;
         }
         Some(Action::Storage) => println!("{:#}", maintenance::storage(&home)?),
         Some(Action::ExportSettings) => println!("{:#}", maintenance::settings_export(&home)?),
@@ -795,12 +797,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
                 .context(
                     "Rust checkout unavailable; use update --manifest-path PATH/TO/Cargo.toml",
                 )?;
-            let status = std::process::Command::new("cargo")
-                .args(["install", "--locked", "--force", "--path"])
-                .arg(source)
-                .status()
-                .context("start cargo install")?;
-            if !status.success() {
+            if !run_cargo_update(source)? {
                 return Ok(ExitCode::FAILURE);
             }
         }
@@ -1032,7 +1029,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
             let mut sleep = prevent_sleep::PreventSleep::load(&home);
             let mut images = args.image;
             if !args.resume_pending && task.is_none() {
-                if agent.session.info.cwd != cwd {
+                if !frabhand::platform::paths_match(&agent.session.info.cwd, &cwd) {
                     // Explicit --image paths are relative to the caller, not to the resumed project.
                     for image in &mut images {
                         *image = cwd.join(&*image);
@@ -1045,7 +1042,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
                 sleep.update_cli(true);
                 let prompt = task.map(|text| expand(&home, &agent, text));
                 let input = prompt.as_deref().map(|text| (text, images.as_slice()));
-                let result = send_turn(&mut agent, input, args.json, false).await;
+                let result = Box::pin(send_turn(&mut agent, input, args.json, false)).await;
                 sleep.update_cli(false);
                 *reported = args.json;
                 if args.switch_connection {
@@ -1058,7 +1055,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
             } else if args.tui
                 || (!args.line && io::stdin().is_terminal() && io::stdout().is_terminal())
             {
-                terminal::run(
+                Box::pin(terminal::run(
                     home,
                     agent,
                     images,
@@ -1066,7 +1063,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
                     &mut overrides,
                     sleep,
                     &cwd,
-                )
+                ))
                 .await?;
             } else {
                 eprintln!(
@@ -1148,7 +1145,13 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
                         sleep.update_cli(true);
                     }
                     let previous = agent.session.info.id.clone();
-                    match interactive::line_command(&mut agent, &input, &mut overrides).await {
+                    match Box::pin(interactive::line_command(
+                        &mut agent,
+                        &input,
+                        &mut overrides,
+                    ))
+                    .await
+                    {
                         Ok(Some(response)) => {
                             if previous != agent.session.info.id && !images.is_empty() {
                                 images.clear();
@@ -1176,7 +1179,7 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
                     }
                     let message = (!retry).then_some((input.as_str(), images.as_slice()));
                     sleep.update_cli(true);
-                    match send_turn(&mut agent, message, false, true).await {
+                    match Box::pin(send_turn(&mut agent, message, false, true)).await {
                         Ok(_) => interactive::show_next(&agent).await,
                         Err(error) => eprintln!("Error: {error:#}"),
                     }
@@ -1190,12 +1193,70 @@ async fn run(args: Args, reported: &mut bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn run_cargo_update(source: &Path) -> Result<bool> {
+    // Windows forbids overwriting a running executable, but allows renaming it aside first.
+    #[cfg(windows)]
+    let moved = move_running_cargo_exe();
+    let status = std::process::Command::new("cargo")
+        .args(["install", "--locked", "--force", "--path"])
+        .arg(source)
+        .status()
+        .context("start cargo install")?;
+    #[cfg(windows)]
+    if let Some((original, backup)) = moved
+        && !status.success()
+        && !original.exists()
+    {
+        let _ = std::fs::rename(&backup, &original);
+    }
+    Ok(status.success())
+}
+
+#[cfg(windows)]
+fn cargo_install_bin_dir() -> Option<PathBuf> {
+    if let Some(root) = env::var_os("CARGO_INSTALL_ROOT").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(root).join("bin"));
+    }
+    if let Some(home) = env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home).join("bin"));
+    }
+    frabhand::platform::home_dir().map(|home| home.join(".cargo").join("bin"))
+}
+
+#[cfg(windows)]
+fn move_running_cargo_exe() -> Option<(PathBuf, PathBuf)> {
+    let exe = frabhand::platform::canonicalize(&env::current_exe().ok()?).ok()?;
+    let bin_dir =
+        cargo_install_bin_dir().and_then(|dir| frabhand::platform::canonicalize(&dir).ok())?;
+    let target = bin_dir.join(format!("{APP_NAME}.exe"));
+    if !exe
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&target.to_string_lossy())
+    {
+        return None;
+    }
+    let backup = bin_dir.join(format!("{APP_NAME}.exe.old"));
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(&exe, &backup).ok()?;
+    Some((exe, backup))
+}
+
+fn main() -> ExitCode {
     let args = Args::parse();
     let json = args.json && (args.print.is_some() || args.resume_pending);
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut reported = false;
-    match run(args, &mut reported).await {
+    // Keep the top-level future off the 1 MiB default Windows main-thread stack.
+    match runtime.block_on(Box::pin(run(args, &mut reported))) {
         Ok(code) => code,
         Err(error) if json && !reported => {
             let (code, message) = startup_failure(&error);

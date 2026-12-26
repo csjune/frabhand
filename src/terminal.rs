@@ -4,6 +4,7 @@
 mod ansi;
 use ansi::clean;
 mod busy_commands;
+mod clipboard;
 mod composer;
 mod confirmation;
 use composer::Composer;
@@ -265,9 +266,9 @@ fn wrap_graphemes(text: &str, columns: usize, share_separator: bool) -> Vec<Stri
 fn edit_draft(draft: &str, cwd: &Path) -> Result<String> {
     let spec = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".into());
-    let parts = shlex::split(&spec).context("invalid VISUAL or EDITOR command")?;
-    let (editor, args) = parts.split_first().context("configure VISUAL or EDITOR")?;
+        .unwrap_or_else(|_| frabhand::platform::default_editor().into());
+    let (editor, args) = frabhand::platform::parse_editor_command(&spec)
+        .context("invalid VISUAL or EDITOR command")?;
     let mut file = tempfile::Builder::new().suffix(".txt").tempfile()?;
     file.write_all(draft.as_bytes())?;
     file.flush()?;
@@ -669,65 +670,34 @@ impl Picker {
 }
 
 async fn clipboard_image() -> Result<tempfile::NamedTempFile> {
-    const LIMIT: usize = frabhand::attachments::INPUT_MAX;
-    let mut file = tempfile::Builder::new().suffix(".png").tempfile()?;
-    if cfg!(target_os = "macos") {
-        let script = "on run argv\nset f to open for access POSIX file (item 1 of argv) with write permission\n\
-            try\nwrite (the clipboard as «class PNGf») to f\nend try\nclose access f\nend run";
-        let status = tokio::time::timeout(
-            Duration::from_secs(4),
-            tokio::process::Command::new("osascript")
-                .args(["-e", script, "--"])
-                .arg(file.path())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await??;
-        ensure!(
-            status.success() && file.as_file().metadata()?.len() <= LIMIT as u64,
-            "could not read clipboard image"
-        );
-        let data = std::fs::read(file.path())?;
-        ensure!(
-            frabhand::provider::image_mime(&data).is_some(),
-            "no supported image on the clipboard"
-        );
-        return Ok(file);
-    }
-    use tokio::io::AsyncReadExt;
-    for (program, args) in [
-        ("wl-paste", ["--type", "image/png"].as_slice()),
-        (
-            "xclip",
-            ["-selection", "clipboard", "-t", "image/png", "-o"].as_slice(),
-        ),
-    ] {
-        let child = tokio::process::Command::new(program)
-            .args(args)
-            .kill_on_drop(true)
-            .stderr(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .spawn();
-        let Ok(mut child) = child else { continue };
-        let mut data = Vec::new();
-        let mut output = child
-            .stdout
-            .take()
-            .context("clipboard has no output")?
-            .take((LIMIT + 1) as u64);
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(3), output.read_to_end(&mut data)).await,
-            Ok(Ok(_))
-        ) {
-            continue;
+    clipboard::image().await
+}
+
+fn quote_file_mention(path: &str) -> Option<Cow<'_, str>> {
+    #[cfg(windows)]
+    {
+        if path.contains('\0') {
+            return None;
         }
-        if data.len() <= LIMIT && frabhand::provider::image_mime(&data).is_some() {
-            file.write_all(&data)?;
-            return Ok(file);
+        if !path.is_empty()
+            && !path
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '`'))
+        {
+            return Some(Cow::Borrowed(path));
         }
+        if !path.contains('\'') {
+            return Some(Cow::Owned(format!("'{path}'")));
+        }
+        if !path.contains('"') {
+            return Some(Cow::Owned(format!("\"{path}\"")));
+        }
+        shlex::try_quote(path).ok()
     }
-    anyhow::bail!("no supported image on the clipboard (use wl-paste or xclip on Linux)")
+    #[cfg(not(windows))]
+    {
+        shlex::try_quote(path).ok()
+    }
 }
 
 struct FileMenu {
@@ -1265,7 +1235,7 @@ impl View {
         }
         let choices = files::file_matches(cwd, home, &token[1..])
             .into_iter()
-            .filter_map(|path| Some((format!("@{}", shlex::try_quote(&path).ok()?), clean(&path))))
+            .filter_map(|path| Some((format!("@{}", quote_file_mention(&path)?), clean(&path))))
             .collect();
         self.files = Some(FileMenu { token, choices });
     }

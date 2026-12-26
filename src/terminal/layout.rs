@@ -6,7 +6,7 @@ use super::markdown::markdown;
 use super::{Tone, clean, truncate};
 use frabhand::{agent::Agent, config::Provider};
 use ratatui_core::style::Color;
-use std::{env, path::PathBuf};
+use std::env;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -439,12 +439,11 @@ impl Footer {
             .filter(|name| name != "Current connection")
             .map(|name| format!(" · {name}"))
             .unwrap_or_default();
-        let cwd = &agent.session.info.cwd;
-        let home = env::var_os("HOME")
-            .or_else(|| env::var_os("USERPROFILE"))
-            .map(PathBuf::from);
+        let cwd = frabhand::platform::strip_verbatim(agent.session.info.cwd.clone());
+        let home = frabhand::platform::home_dir()
+            .map(|dir| frabhand::platform::canonicalize(&dir).unwrap_or(dir));
         let folder = home
-            .and_then(|home| cwd.strip_prefix(home).ok())
+            .and_then(|home| cwd.strip_prefix(home).ok().map(std::path::Path::to_owned))
             .map(|p| {
                 if p.as_os_str().is_empty() {
                     "~".into()
@@ -453,14 +452,6 @@ impl Footer {
                 }
             })
             .unwrap_or_else(|| cwd.display().to_string());
-        #[cfg(windows)]
-        let folder = folder.strip_prefix(r"\\?\").map_or_else(
-            || folder.clone(),
-            |path| {
-                path.strip_prefix(r"UNC\")
-                    .map_or_else(|| path.to_owned(), |unc| format!(r"\\{unc}"))
-            },
-        );
         let host = reqwest::Url::parse(&cfg.api_base)
             .ok()
             .and_then(|url| {

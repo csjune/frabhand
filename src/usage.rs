@@ -245,7 +245,7 @@ impl Auxiliary {
         loop {
             match fs2::FileExt::try_lock_exclusive(&guard) {
                 Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if crate::platform::is_lock_contended(&e) => {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
                 Err(e) => return Err(e.into()),
@@ -384,5 +384,32 @@ mod tests {
         );
         e.body = json!({"error":{"resets_in_seconds": 604800}});
         assert_eq!(plan(&e, 1000.0, 0.0, 0.0, None), None);
+    }
+
+    #[tokio::test]
+    async fn auxiliary_lock_waits_for_contended_holder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cfg = Config::new(Default::default(), Default::default(), false).unwrap();
+        let mut s = session::Session::create(home, home.to_owned(), cfg.clone()).unwrap();
+        s.info.status = "done".into();
+        s.save().unwrap();
+        let id = s.info.id.clone();
+        let lock_path = s.dir.join("auxiliary.lock");
+        let holder = session::private_file(&lock_path, false).unwrap();
+        fs2::FileExt::lock_exclusive(&holder).unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            drop(holder);
+        });
+        let aux = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            Auxiliary::start(home, &cfg, &id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        release.await.unwrap();
+        drop(aux);
     }
 }

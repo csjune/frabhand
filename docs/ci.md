@@ -1,8 +1,8 @@
 # CI
 
 Pushes to `main`, pull requests and manual dispatches run `rust-ci.yml`.
-The build reads the pinned submodule. Linux checks formatting, Clippy and release contracts.
-Linux and macOS run the Rust tests with local fixtures. Windows checks compilation of all targets.
+The build reads the pinned submodule. Linux checks formatting and release contracts; Linux and Windows run Clippy.
+Linux, macOS and Windows run the Rust tests with local fixtures.
 Manual builds can upload platform-specific binaries. See [release instructions](releasing.md).
 
 CI cancels superseded checks for the same branch or pull request. CI and packaging use separate Rust

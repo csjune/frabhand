@@ -394,7 +394,7 @@ fn matching_directory(root: &Path, cwd: Option<&Path>, prefix: &str) -> Result<V
         if let Ok(bytes) = fs::read(entry.path().join("session.json"))
             && let Ok(info) = serde_json::from_slice::<Info>(&bytes)
             && name == info.id
-            && cwd.is_none_or(|cwd| cwd == info.cwd)
+            && cwd.is_none_or(|cwd| crate::platform::paths_match(cwd, &info.cwd))
         {
             if name == prefix {
                 return Ok(vec![info]);

@@ -18,8 +18,8 @@ fn find(program: &str) -> Option<PathBuf> {
         .iter()
         .flat_map(env::split_paths)
         .collect();
-    if let Some(home) = env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
+    if let Some(home) = frabhand::platform::home_dir() {
+        dirs.push(home.join(".local/bin"));
     }
     dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
     dirs.into_iter()
@@ -75,16 +75,15 @@ fn bundled_codex(dir: &Path) -> Option<PathBuf> {
         .join(platform)
         .join(format!("codex{}", env::consts::EXE_SUFFIX));
     (executable(&path)
-        && path
-            .canonicalize()
+        && frabhand::platform::canonicalize(&path)
             .ok()?
-            .starts_with(dir.canonicalize().ok()?))
+            .starts_with(frabhand::platform::canonicalize(dir).ok()?))
     .then_some(path)
 }
 
 fn codex_path() -> Option<PathBuf> {
     find("codex").or_else(|| {
-        let home = PathBuf::from(env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?);
+        let home = frabhand::platform::home_dir()?;
         if !home.is_absolute() {
             return None;
         }

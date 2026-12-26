@@ -31,7 +31,7 @@ pub(crate) fn enter_session_folder(session: &Session) -> Result<()> {
 
 async fn switch_session(agent: &mut Agent, next: Session) -> Result<()> {
     // A missing or inaccessible folder must not close the active session or fire its end hook.
-    if next.info.cwd != agent.session.info.cwd {
+    if !frabhand::platform::paths_match(&next.info.cwd, &agent.session.info.cwd) {
         enter_session_folder(&next)?;
     }
     agent.session.end_terminal().await;
@@ -102,13 +102,7 @@ pub fn include_images(cwd: &Path, text: &str, images: &mut Vec<PathBuf>) {
         {
             continue;
         }
-        let path = if let Some(relative) = token.strip_prefix("~/") {
-            env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(relative))
-                .unwrap_or_else(|| cwd.join(token))
-        } else {
-            cwd.join(token)
-        };
+        let path = frabhand::platform::expand_tilde(token).unwrap_or_else(|| cwd.join(token));
         let path = if !path.is_file() && token.contains("\\ ") {
             PathBuf::from(path.to_string_lossy().replace("\\ ", " "))
         } else {
@@ -595,14 +589,18 @@ pub async fn command(
         "/context" => {
             let spec = env::var("VISUAL")
                 .or_else(|_| env::var("EDITOR"))
-                .unwrap_or_else(|_| "vi".into());
-            let parts = shlex::split(&spec).context("configure VISUAL or EDITOR")?;
-            let (editor, parts) = parts.split_first().context("configure VISUAL or EDITOR")?;
+                .unwrap_or_else(|_| frabhand::platform::default_editor().into());
+            let (editor, parts) = frabhand::platform::parse_editor_command(&spec)
+                .context("configure VISUAL or EDITOR")?;
             let before = agent.session.items.len();
             agent
                 .session
                 .edit_transcript(async |path| {
-                    let status = Command::new(editor).args(parts).arg(path).status().await?;
+                    let status = Command::new(&editor)
+                        .args(&parts)
+                        .arg(path)
+                        .status()
+                        .await?;
                     ensure!(status.success(), "editor exited with {status}");
                     Ok(())
                 })
@@ -634,11 +632,8 @@ pub async fn command(
         "/export" => {
             let path = if arg.is_empty() {
                 cwd.join(format!("freehand-{}.html", agent.session.info.id))
-            } else if let Some(relative) = arg.strip_prefix("~/") {
-                match env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
-                    Some(home) => PathBuf::from(home).join(relative),
-                    None => cwd.join(arg),
-                }
+            } else if let Some(expanded) = frabhand::platform::expand_tilde(arg) {
+                expanded
             } else {
                 cwd.join(arg)
             };

@@ -3,16 +3,179 @@ use super::Event;
 use std::io;
 
 #[cfg(not(unix))]
-#[derive(Default)]
-pub(super) struct Reader;
+pub(super) use portable::Reader;
 
 #[cfg(not(unix))]
-impl Reader {
-    pub fn next(&mut self) -> io::Result<Option<Event>> {
-        use crossterm::event;
-        event::poll(std::time::Duration::ZERO)?
-            .then(event::read)
-            .transpose()
+mod portable {
+    use super::*;
+    use crossterm::event::{self, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use std::collections::VecDeque;
+
+    // Crossterm's Win32 input reader does not synthesize Event::Paste. Group synchronous bursts
+    // of pasted characters so multi-line pastes insert newlines instead of submitting immediately.
+    const PASTE_BURST_CHARS: usize = 16;
+    const MAX_DRAIN: usize = 65_536;
+
+    #[derive(Default)]
+    pub(crate) struct Reader {
+        queued: VecDeque<Event>,
+    }
+
+    impl Reader {
+        pub fn next(&mut self) -> io::Result<Option<Event>> {
+            if let Some(event) = self.queued.pop_front() {
+                return Ok(Some(event));
+            }
+            if !event::poll(std::time::Duration::ZERO)? {
+                return Ok(None);
+            }
+            let mut batch = vec![event::read()?];
+            while batch.len() < MAX_DRAIN && event::poll(std::time::Duration::ZERO)? {
+                batch.push(event::read()?);
+            }
+            self.ingest(batch);
+            Ok(self.queued.pop_front())
+        }
+
+        fn ingest(&mut self, events: Vec<Event>) {
+            let mut run_events = Vec::new();
+            let mut run_text = String::new();
+            let mut text_after_newline = false;
+            let mut newlines = 0usize;
+
+            let flush = |queued: &mut VecDeque<Event>,
+                         run_events: &mut Vec<Event>,
+                         run_text: &mut String,
+                         text_after_newline: &mut bool,
+                         newlines: &mut usize| {
+                if run_events.is_empty() {
+                    return;
+                }
+                let is_paste = *text_after_newline
+                    || *newlines >= 2
+                    || run_text.chars().count() >= PASTE_BURST_CHARS;
+                if is_paste {
+                    queued.push_back(Event::Paste(std::mem::take(run_text)));
+                    run_events.clear();
+                } else {
+                    run_text.clear();
+                    queued.extend(run_events.drain(..));
+                }
+                *text_after_newline = false;
+                *newlines = 0;
+            };
+
+            for item in events {
+                if let Event::Key(key) = &item {
+                    if key.kind == KeyEventKind::Release {
+                        if run_events.is_empty() {
+                            self.queued.push_back(item);
+                        }
+                        continue;
+                    }
+                    if let Some(ch) = pasteable_char(key) {
+                        if newlines > 0 {
+                            text_after_newline = true;
+                        }
+                        if ch == '\n' {
+                            newlines += 1;
+                        }
+                        run_text.push(ch);
+                        run_events.push(item);
+                        continue;
+                    }
+                }
+                flush(
+                    &mut self.queued,
+                    &mut run_events,
+                    &mut run_text,
+                    &mut text_after_newline,
+                    &mut newlines,
+                );
+                self.queued.push_back(item);
+            }
+            flush(
+                &mut self.queued,
+                &mut run_events,
+                &mut run_text,
+                &mut text_after_newline,
+                &mut newlines,
+            );
+        }
+    }
+
+    fn pasteable_char(key: &KeyEvent) -> Option<char> {
+        let non_shift = key.modifiers - KeyModifiers::SHIFT;
+        if !non_shift.is_empty() {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char(c) if !c.is_control() => Some(c),
+            KeyCode::Enter if key.modifiers.is_empty() => Some('\n'),
+            KeyCode::Tab if key.modifiers.is_empty() => Some('\t'),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn press(code: KeyCode) -> Event {
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+        }
+
+        fn release(code: KeyCode) -> Event {
+            Event::Key(KeyEvent::new_with_kind(
+                code,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ))
+        }
+
+        #[test]
+        fn short_typed_line_with_trailing_enter_stays_individual_keys() {
+            let mut reader = Reader::default();
+            reader.ingest(vec![
+                press(KeyCode::Char('h')),
+                release(KeyCode::Char('h')),
+                press(KeyCode::Char('i')),
+                release(KeyCode::Char('i')),
+                press(KeyCode::Enter),
+                release(KeyCode::Enter),
+            ]);
+            assert_eq!(
+                reader.queued,
+                [
+                    press(KeyCode::Char('h')),
+                    press(KeyCode::Char('i')),
+                    press(KeyCode::Enter),
+                ]
+            );
+        }
+
+        #[test]
+        fn multiline_and_long_bursts_become_paste_events() {
+            let mut reader = Reader::default();
+            reader.ingest(vec![
+                press(KeyCode::Char('a')),
+                release(KeyCode::Char('a')),
+                press(KeyCode::Enter),
+                release(KeyCode::Enter),
+                press(KeyCode::Char('b')),
+                release(KeyCode::Char('b')),
+                press(KeyCode::Esc),
+            ]);
+            assert_eq!(
+                reader.queued,
+                [Event::Paste("a\nb".into()), press(KeyCode::Esc)]
+            );
+
+            reader.queued.clear();
+            let long: String = "x".repeat(PASTE_BURST_CHARS);
+            reader.ingest(long.chars().map(|c| press(KeyCode::Char(c))).collect());
+            assert_eq!(reader.queued, [Event::Paste(long)]);
+        }
     }
 }
 

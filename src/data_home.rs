@@ -109,9 +109,7 @@ fn relocate_sessions(copies: &Path, original: &Path, home: &Path) -> Result<()> 
 
 pub fn migrate(source: &Path, home: &Path, settings: bool, auth: bool) -> Result<()> {
     let original = std::path::absolute(source)?;
-    let source = source
-        .canonicalize()
-        .context("legacy directory not found")?;
+    let source = frabhand::platform::canonicalize(source).context("legacy directory not found")?;
     ensure!(source.is_dir(), "expected a legacy Freehand directory");
     ensure!(
         !home.try_exists()? && !home.is_symlink(),
@@ -120,7 +118,7 @@ pub fn migrate(source: &Path, home: &Path, settings: bool, auth: bool) -> Result
     let parent = home.parent().context("missing parent directory")?;
     session::private_dir(parent)?;
     ensure!(
-        !parent.canonicalize()?.starts_with(&source),
+        !frabhand::platform::canonicalize(parent)?.starts_with(&source),
         "destination cannot be inside the old home"
     );
     // Publish the complete tree at once. Skip transient sockets, daemon endpoints and login caches.

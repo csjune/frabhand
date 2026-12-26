@@ -16,6 +16,7 @@ pub mod image_blobs;
 pub mod instructions;
 pub mod mcp;
 pub mod models;
+pub mod platform;
 mod progress;
 pub mod provider;
 pub mod services;

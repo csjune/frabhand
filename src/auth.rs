@@ -146,7 +146,7 @@ impl Store {
             loop {
                 match FileExt::try_lock_exclusive(&file) {
                     Ok(()) => return Ok(file),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(e) if crate::platform::is_lock_contended(&e) => {
                         time::sleep(Duration::from_millis(100)).await
                     }
                     Err(e) => return Err(e),
@@ -678,18 +678,59 @@ async fn callback(listener: TcpListener, state: &str) -> Result<(String, Option<
     }
 }
 
+#[cfg(windows)]
+fn open_browser_windows(url: &str) {
+    use std::ffi::c_void;
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.bytes().any(|b| b == 0 || b < 0x20)
+    {
+        return;
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    const SW_SHOWNORMAL: i32 = 1;
+    // SAFETY: verb and target are NUL-terminated UTF-16 strings; ShellExecuteW handles URLs
+    // directly without invoking cmd.exe, avoiding '&' query-parameter parsing issues.
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 pub fn open_browser(url: &str) {
-    let program = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(program)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    #[cfg(windows)]
+    open_browser_windows(url);
+    #[cfg(not(windows))]
+    {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(program)
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 #[cfg(test)]

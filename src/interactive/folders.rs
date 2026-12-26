@@ -1,11 +1,8 @@
 //! Personal @ completion roots are not instruction roots and never grant project trust.
 use anyhow::{Context, Result, ensure};
-use frabhand::config;
+use frabhand::{config, platform};
 use serde_json::{Map, Value, json};
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 const KEY: &str = "additional_directories";
 
@@ -28,7 +25,7 @@ fn saved(value: &Value) -> Vec<String> {
 }
 
 pub(crate) fn list(home: &Path, cwd: &Path) -> Vec<String> {
-    let Ok(project) = cwd.canonicalize() else {
+    let Ok(project) = platform::canonicalize(cwd) else {
         return vec![];
     };
     let Ok(doc) = config::document(home) else {
@@ -40,7 +37,7 @@ pub(crate) fn list(home: &Path, cwd: &Path) -> Vec<String> {
 }
 
 pub(crate) fn change(home: &Path, cwd: &Path, arg: &str, remove: bool) -> Result<String> {
-    let project = cwd.canonicalize()?;
+    let project = platform::canonicalize(cwd)?;
     let key = project.to_str().context("Project path is not UTF-8")?;
     let mut raw = arg.trim();
     for quote in ['\'', '"'] {
@@ -53,24 +50,18 @@ pub(crate) fn change(home: &Path, cwd: &Path, arg: &str, remove: bool) -> Result
         !raw.is_empty() && !raw.contains(char::is_control),
         "Which folder?"
     );
-    let path = if let Ok(rest) = Path::new(raw).strip_prefix("~") {
-        PathBuf::from(
-            env::var_os("HOME")
-                .or_else(|| env::var_os("USERPROFILE"))
-                .context("No home folder")?,
-        )
-        .join(rest)
+    let path = if raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with(r"~\")) {
+        platform::expand_tilde(raw).context("No home folder")?
     } else {
         project.join(raw)
     };
-    let target = path
-        .canonicalize()
+    let target = platform::canonicalize(&path)
         .or_else(|e| if remove { Ok(path.clone()) } else { Err(e) })?;
     if !remove {
         ensure!(target.is_dir(), "Not a folder");
         ensure!(target != project, "That is already the project folder.");
         ensure!(
-            !target.starts_with(home.canonicalize()?),
+            !target.starts_with(platform::canonicalize(home)?),
             "Cannot add the private profile"
         );
     }

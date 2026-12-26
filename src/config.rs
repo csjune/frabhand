@@ -624,15 +624,25 @@ pub fn project_trusted(home: &std::path::Path, cwd: &std::path::Path) -> Result<
 }
 
 pub fn project_trust(home: &std::path::Path, cwd: &std::path::Path) -> Result<Option<bool>> {
-    let project = crate::commands::git_root(cwd).unwrap_or_else(|| cwd.to_owned());
-    Ok(document(home)?
-        .get("projects")
-        .and_then(|projects| projects.get(project.to_string_lossy().as_ref()))
-        .and_then(|value| match value.as_str() {
-            Some("trusted") => Some(true),
-            Some("untrusted") => Some(false),
-            _ => None,
-        }))
+    let project = crate::commands::git_root(cwd)
+        .unwrap_or_else(|| crate::platform::strip_verbatim(cwd.to_owned()));
+    let doc = document(home)?;
+    let Some(projects) = doc.get("projects").and_then(serde_json::Value::as_object) else {
+        return Ok(None);
+    };
+    let lookup = projects
+        .get(project.to_string_lossy().as_ref())
+        .or_else(|| {
+            projects
+                .iter()
+                .find(|(key, _)| crate::platform::paths_match(std::path::Path::new(key), &project))
+                .map(|(_, value)| value)
+        });
+    Ok(lookup.and_then(|value| match value.as_str() {
+        Some("trusted") => Some(true),
+        Some("untrusted") => Some(false),
+        _ => None,
+    }))
 }
 
 pub fn set_project_trust(
@@ -640,7 +650,8 @@ pub fn set_project_trust(
     cwd: &std::path::Path,
     decision: bool,
 ) -> Result<()> {
-    let project = crate::commands::git_root(cwd).unwrap_or_else(|| cwd.to_owned());
+    let project = crate::commands::git_root(cwd)
+        .unwrap_or_else(|| crate::platform::strip_verbatim(cwd.to_owned()));
     edit_document(home, |data| {
         let projects = data
             .entry("projects")

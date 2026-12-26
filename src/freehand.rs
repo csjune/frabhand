@@ -250,7 +250,16 @@ impl Candidate {
     }
 
     pub fn in_project(&self, project: &Path) -> bool {
-        self.cwd == project || self.project.as_deref() == Some(project)
+        let normalize = |path: &Path| {
+            crate::platform::canonicalize(path)
+                .unwrap_or_else(|_| crate::platform::strip_verbatim(path.to_owned()))
+        };
+        let target = normalize(project);
+        normalize(&self.cwd) == target
+            || self
+                .project
+                .as_deref()
+                .is_some_and(|p| normalize(p) == target)
     }
 
     pub fn exists(&self, home: &Path) -> bool {
@@ -264,17 +273,15 @@ impl Candidate {
 
     fn check_destination(&self, home: &Path) -> Result<()> {
         // Resolve the nearest existing ancestor without creating a home during previews.
-        let root = self
-            .dir
-            .parent()
-            .context("missing sessions directory")?
-            .canonicalize()?;
+        let root = crate::platform::canonicalize(
+            self.dir.parent().context("missing sessions directory")?,
+        )?;
         let target = std::path::absolute(home)?;
         let anchor = target
             .ancestors()
             .find(|p| p.exists())
             .context("missing destination parent")?;
-        let resolved = anchor.canonicalize()?.join(target.strip_prefix(anchor)?);
+        let resolved = crate::platform::canonicalize(anchor)?.join(target.strip_prefix(anchor)?);
         ensure!(
             resolved.join("sessions") != root && !resolved.starts_with(&root),
             "FreeHand and frabhand must have separate session directories"

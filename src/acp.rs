@@ -406,7 +406,7 @@ impl Server {
                     let prompt = prompt(params)?;
                     let cwd = &conversation.cwd;
                     let selected = session::find(&self.home, cwd, Some(sid)).map_err(|_| BUSY)?;
-                    if selected.id != sid || selected.cwd != *cwd {
+                    if selected.id != sid || !frabhand::platform::paths_match(&selected.cwd, cwd) {
                         return Err(BUSY);
                     }
                     let session = Session::open(&self.home, selected).map_err(|_| BUSY)?;
@@ -463,7 +463,7 @@ impl Server {
                 "cwd must be an existing absolute directory",
             ));
         }
-        let cwd = cwd.canonicalize().map_err(|_| INTERNAL)?;
+        let cwd = frabhand::platform::canonicalize(cwd).map_err(|_| INTERNAL)?;
         #[cfg(unix)]
         let mcp = crate::acp_mcp::validate(params.get("mcpServers"), &cwd, &self.home)
             .map_err(|_| RpcError(-32602, "Invalid or duplicate client-provided MCP server"))?;
@@ -477,7 +477,7 @@ impl Server {
             }
             let selected = session::find(&self.home, &cwd, Some(sid))
                 .map_err(|_| RpcError(-32602, "Session not found"))?;
-            if selected.id != sid || selected.cwd != cwd {
+            if selected.id != sid || !frabhand::platform::paths_match(&selected.cwd, &cwd) {
                 return Err(RpcError(-32602, "Session or cwd does not match"));
             }
             Session::open(&self.home, selected).map_err(|_| BUSY)?

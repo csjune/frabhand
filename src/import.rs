@@ -59,7 +59,8 @@ pub fn run(home: &Path, Source::Freehand(opts): Source, overrides: Settings) -> 
         "use --dry-run with an ID, --project DIR or --all"
     );
     if let Some(dir) = opts.project {
-        let project = dir.canonicalize().context("invalid project directory")?;
+        let project =
+            frabhand::platform::canonicalize(&dir).context("invalid project directory")?;
         rows.retain(|row| row.in_project(&project));
     }
     let cfg = if listing {

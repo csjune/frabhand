@@ -39,17 +39,19 @@ pub async fn invoke(
         .kill_on_drop(true);
     for (key, _) in env::vars_os() {
         let name = key.to_string_lossy();
-        if name.starts_with("COPILOT_PROVIDER")
-            || matches!(&*name, "COPILOT_API_URL" | "GITHUB_COPILOT_API_TOKEN")
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("COPILOT_PROVIDER")
+            || matches!(
+                upper.as_str(),
+                "COPILOT_API_URL" | "GITHUB_COPILOT_API_TOKEN"
+            )
         {
             command.env_remove(key);
         }
     }
-    #[cfg(unix)]
-    command.process_group(0);
+    crate::platform::ProcessTree::configure(&mut command);
     let mut child = command.spawn().context(INSTALL)?;
-    #[cfg(unix)]
-    let mut group = Group(child.id());
+    let tree = crate::platform::ProcessTree::attach(&child);
     let mut stdin = child.stdin.take().context("missing Copilot input pipe")?;
     let mut stdout = BufReader::new(child.stdout.take().context("missing Copilot output pipe")?);
     data["operation"] = json!(operation);
@@ -101,27 +103,10 @@ pub async fn invoke(
     .await
     .context("Copilot adapter timed out")??;
     let finished = timeout(Duration::from_secs(2), child.wait()).await;
-    #[cfg(unix)]
     if matches!(finished, Ok(Ok(_))) {
-        group.0 = None;
+        tree.disarm();
     }
-    #[cfg(not(unix))]
-    let _ = finished;
     Ok(result)
-}
-
-#[cfg(unix)]
-struct Group(Option<u32>);
-#[cfg(unix)]
-impl Drop for Group {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            // SAFETY: the child was started in its own process group.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-        }
-    }
 }
 
 pub async fn login(

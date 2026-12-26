@@ -45,23 +45,38 @@ async fn shell_json(
     } else {
         Command::new("sh")
     };
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Pass the command verbatim inside outer quotes so cmd /C strips only the outer pair
+        // and preserves embedded quotes instead of MSVC-escaping them into \" sequences.
         proc.args(["/D", "/C"]);
-    } else {
-        proc.arg("-c");
+        proc.as_std_mut().raw_arg(format!("\"{command}\""));
     }
+    #[cfg(not(windows))]
+    {
+        proc.arg("-c").arg(command);
+    }
+    crate::platform::ProcessTree::configure(&mut proc);
     let mut child = proc
-        .arg(command)
         .current_dir(cwd)
         .kill_on_drop(true)
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout.try_clone()?))
         .stderr(Stdio::from(stderr.try_clone()?))
         .spawn()?;
+    let tree = crate::platform::ProcessTree::attach(&child);
     Ok(
         match timeout(Duration::from_secs_f64(wait), child.wait()).await {
-            Ok(status) => Some((status?, stdout, stderr)),
-            Err(_) => None,
+            Ok(status) => {
+                tree.disarm();
+                Some((status?, stdout, stderr))
+            }
+            Err(_) => {
+                drop(tree);
+                let _ = child.start_kill();
+                None
+            }
         },
     )
 }
@@ -265,6 +280,46 @@ mod tests {
             let spec = StatusCommand::for_session(&s).unwrap();
             let result = timeout(Duration::from_secs(3), spec.run()).await.unwrap();
             assert_eq!(result.as_deref(), expected);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_hooks_preserve_embedded_quotes_and_time_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let work = home.join("space dir");
+        std::fs::create_dir(&work).unwrap();
+        let s = Session::create(
+            home,
+            work.clone(),
+            Config::new(Default::default(), Default::default(), false).unwrap(),
+        )
+        .unwrap();
+        let out_file = work.join("quoted out.txt");
+        let cmd = format!("echo \"hello world\" > \"{}\"", out_file.display());
+        session::write_json(
+            &home.join("config.json"),
+            &json!({"hooks":{"on_session_start":cmd}}),
+        )
+        .unwrap();
+        assert!(run(&s, "on_session_start", Value::Null).await.is_none());
+        let saved = std::fs::read_to_string(&out_file).unwrap();
+        assert!(saved.contains("hello world"), "{saved:?}");
+
+        for (command, expected) in [
+            ("echo   OK", Some("  OK")),
+            ("echo ignored & exit 2", None),
+            ("ping -n 6 127.0.0.1 > nul", None),
+        ] {
+            session::write_json(
+                &home.join("config.json"),
+                &json!({"status_line":{"command":command,"timeout_s":0.3}}),
+            )
+            .unwrap();
+            let spec = StatusCommand::for_session(&s).unwrap();
+            let result = timeout(Duration::from_secs(4), spec.run()).await.unwrap();
+            assert_eq!(result.as_deref(), expected, "{command}");
         }
     }
 }

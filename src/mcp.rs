@@ -150,18 +150,18 @@ pub fn expanded_env(spec: &Spec) -> BTreeMap<&str, String> {
 struct Process {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    group: Option<u32>,
+    _tree: crate::platform::ProcessTree,
     _child: Child,
 }
 
 impl Process {
     fn new(spec: Spec) -> Result<Self> {
         let env = expanded_env(&spec);
-        let mut command = Command::new(
-            spec.command
-                .as_ref()
-                .context("MCP stdio server has no command")?,
-        );
+        let program = spec
+            .command
+            .as_deref()
+            .context("MCP stdio server has no command")?;
+        let mut command = Command::new(crate::platform::resolve_executable(program));
         command
             .args(&spec.args)
             .envs(env)
@@ -172,13 +172,13 @@ impl Process {
         if let Some(cwd) = spec.cwd {
             command.current_dir(cwd);
         }
-        #[cfg(unix)]
-        command.process_group(0);
+        crate::platform::ProcessTree::configure(&mut command);
         let mut child = command.spawn().context("could not start MCP server")?;
+        let tree = crate::platform::ProcessTree::attach(&child);
         Ok(Self {
             input: child.stdin.take().context("missing MCP stdin")?,
             output: BufReader::new(child.stdout.take().context("missing MCP stdout")?),
-            group: child.id(),
+            _tree: tree,
             _child: child,
         })
     }
@@ -203,20 +203,6 @@ impl Process {
                 return Ok(value);
             }
             data.clear();
-        }
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if let Some(pid) = self.group {
-            #[cfg(unix)]
-            // SAFETY: the child is still owned and was started in its own process group.
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
-            }
-            #[cfg(not(unix))]
-            let _ = pid;
         }
     }
 }

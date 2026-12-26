@@ -359,3 +359,64 @@ async fn http_redirects_never_replay_configured_headers() {
     );
     assert!(!error.contains("/other"));
 }
+
+#[cfg(windows)]
+#[test]
+fn stdio_resolves_cmd_shim_via_pathext() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let script = root.join("demo-mcp.ps1");
+    std::fs::write(
+        &script,
+        "$r1 = [Console]::In.ReadLine()\r\n\
+         if ($r1 -notlike '*\"method\":\"initialize\"*') { exit 9 }\r\n\
+         [Console]::Out.WriteLine(\
+         '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}')\r\n\
+         [Console]::Out.Flush()\r\n\
+         $r2 = [Console]::In.ReadLine()\r\n\
+         if ($r2 -notlike '*\"method\":\"notifications/initialized\"*') { exit 10 }\r\n\
+         $r3 = [Console]::In.ReadLine()\r\n\
+         if ($r3 -notlike '*\"method\":\"tools/list\"*') { exit 11 }\r\n\
+         [Console]::Out.WriteLine(\
+         '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"win_tool\"}]}}')\r\n\
+         [Console]::Out.Flush()\r\n",
+    )
+    .unwrap();
+    let shim = root.join("demo-mcp.cmd");
+    std::fs::write(
+        &shim,
+        "@echo off\r\n\
+         powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0demo-mcp.ps1\"\r\n",
+    )
+    .unwrap();
+    let path_env = std::env::join_paths(
+        std::iter::once(root.to_path_buf()).chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
+        ),
+    )
+    .unwrap();
+    let add = cmd(root)
+        .env("PATH", &path_env)
+        .args(["add", "winshim", "--", "demo-mcp"])
+        .output()
+        .unwrap();
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    let tools = cmd(root)
+        .env("PATH", &path_env)
+        .args(["tools", "winshim", "--json", "--timeout", "10"])
+        .output()
+        .unwrap();
+    assert!(
+        tools.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tools.stderr)
+    );
+    let items: Value = serde_json::from_slice(&tools.stdout).unwrap();
+    assert_eq!(items[0]["name"], "win_tool");
+}

@@ -17,6 +17,14 @@ use tokio::{
 };
 
 #[cfg(windows)]
+fn normalize_win_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_owned()
+}
+
+#[cfg(windows)]
 fn find_bash() -> Option<std::path::PathBuf> {
     let system = env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -28,19 +36,26 @@ fn find_bash() -> Option<std::path::PathBuf> {
         .collect();
     let native = path.iter().filter_map(|dir| {
         // Windows ships a bash.exe launcher that requires a WSL distribution.
+        let normalized = normalize_win_dir(dir);
         let wsl = system.as_ref().is_some_and(|root| {
-            ["System32", "SysWOW64", "Sysnative"].iter().any(|part| {
-                dir.to_string_lossy()
-                    .eq_ignore_ascii_case(&root.join(part).to_string_lossy())
-            })
+            ["System32", "SysWOW64", "Sysnative"]
+                .iter()
+                .any(|part| normalized.eq_ignore_ascii_case(&normalize_win_dir(&root.join(part))))
         });
         (!wsl).then(|| dir.join("bash.exe"))
     });
-    let git_on_path = path.iter().filter_map(|dir| {
-        dir.join("git.exe")
+    let git_on_path = path.iter().flat_map(|dir| {
+        let root = dir
+            .join("git.exe")
             .is_file()
-            .then(|| dir.parent().map(|root| root.join("bin/bash.exe")))
-            .flatten()
+            .then(|| dir.parent())
+            .flatten();
+        [
+            root.map(|r| r.join("bin").join("bash.exe")),
+            root.map(|r| r.join("usr").join("bin").join("bash.exe")),
+        ]
+        .into_iter()
+        .flatten()
     });
     let installed = [
         ("ProgramFiles", "Git/bin/bash.exe"),
@@ -90,6 +105,42 @@ const CORE: &[&str] = &[
     "CRABHAND_HOME",
     "CRABHAND_SESSION",
 ];
+
+#[cfg(windows)]
+const WINDOWS_CORE: &[&str] = &[
+    "APPDATA",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "OS",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERDOMAIN",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
+
+fn is_core_env(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        CORE.iter()
+            .chain(WINDOWS_CORE)
+            .any(|key| key.eq_ignore_ascii_case(name))
+    }
+    #[cfg(not(windows))]
+    {
+        CORE.contains(&name)
+    }
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -185,7 +236,7 @@ impl Environment {
             match self.inherit.as_deref() {
                 Some(value) if value.eq_ignore_ascii_case("none") => return false,
                 Some(value)
-                    if value.eq_ignore_ascii_case("core") && !CORE.contains(&name.as_ref()) =>
+                    if value.eq_ignore_ascii_case("core") && !is_core_env(name.as_ref()) =>
                 {
                     return false;
                 }
@@ -206,23 +257,15 @@ impl Environment {
                     other => other.to_string(),
                 };
                 if !value.contains('\0') {
+                    #[cfg(windows)]
+                    values.retain(|existing, _| {
+                        !existing.to_string_lossy().eq_ignore_ascii_case(key)
+                    });
                     values.insert(key.into(), value.into());
                 }
             }
         }
         Ok(values)
-    }
-}
-
-#[cfg(unix)]
-struct ProcessGroup(u32);
-#[cfg(unix)]
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
-        // SAFETY: a negative PID addresses the child's process group created below; no pointers are involved.
-        unsafe {
-            libc::kill(-(self.0 as i32), libc::SIGKILL);
-        }
     }
 }
 
@@ -428,14 +471,16 @@ async fn exec(
     let mut cmd = bash(command, &session.info.cwd)?;
     let mut environment: BTreeMap<_, _> = env::vars_os().collect();
     for prefix in ["FRABHAND", "CRABHAND"] {
-        environment.insert(
-            format!("{prefix}_HOME").into(),
-            session.home().as_os_str().into(),
-        );
-        environment.insert(
-            format!("{prefix}_SESSION").into(),
-            session.dir.as_os_str().into(),
-        );
+        for (suffix, val) in [
+            ("HOME", session.home().as_os_str()),
+            ("SESSION", session.dir.as_os_str()),
+        ] {
+            let key = format!("{prefix}_{suffix}");
+            #[cfg(windows)]
+            environment
+                .retain(|existing, _| !existing.to_string_lossy().eq_ignore_ascii_case(&key));
+            environment.insert(key.into(), val.into());
+        }
     }
     if let Some(policy) = &session.config.runtime.shell_environment_policy {
         environment = policy.apply(environment)?;
@@ -453,15 +498,10 @@ async fn exec(
         .stdout(file.as_file().try_clone()?)
         .stderr(file.as_file().try_clone()?)
         .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.as_std_mut().process_group(0);
-    }
+    crate::platform::ProcessTree::configure(&mut cmd);
     let mut child = cmd.spawn().context("start bash")?;
     drop(cmd);
-    #[cfg(unix)]
-    let group = ProcessGroup(child.id().context("missing child process ID")?);
+    let group = crate::platform::ProcessTree::attach(&child);
     // Cancelling a turn drops this future, so publish the private output file before the first await.
     file.persist(output_file)?;
     let mut remaining = MODEL_LIMIT;
@@ -485,12 +525,10 @@ async fn exec(
     let (status, timed_out) = loop {
         tokio::select! {
             status = child.wait() => {
-                #[cfg(unix)]
-                std::mem::forget(group);
+                group.disarm();
                 break (status?, false);
             }
             _ = &mut timer => {
-                #[cfg(unix)]
                 drop(group);
                 let _ = child.start_kill();
                 break (child.wait().await?, true);
@@ -558,14 +596,9 @@ async fn capture(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.as_std_mut().process_group(0);
-    }
+    crate::platform::ProcessTree::configure(&mut cmd);
     let mut child = cmd.spawn().context("start bash")?;
-    #[cfg(unix)]
-    let group = ProcessGroup(child.id().context("missing child process ID")?);
+    let group = crate::platform::ProcessTree::attach(&child);
     let out = child.stdout.take().context("missing stdout pipe")?;
     let err = child.stderr.take().context("missing stderr pipe")?;
     let collect = async {
@@ -578,7 +611,6 @@ async fn capture(
         match timeout(timeout_s, collect).await {
             Ok(result) => result,
             Err(_) => {
-                #[cfg(unix)]
                 drop(group);
                 let _ = child.kill().await;
                 return Ok(None);
@@ -588,8 +620,7 @@ async fn capture(
         collect.await
     };
     let (status, (out, err, truncated)) = result?;
-    #[cfg(unix)]
-    std::mem::forget(group);
+    group.disarm();
     let mut text = String::from_utf8_lossy(&out).into_owned();
     if !err.is_empty() {
         text.push_str(&format!("\n[stderr]\n{}", String::from_utf8_lossy(&err)));
@@ -764,5 +795,35 @@ fn environment_filters_preserve_priority_and_case_folding() {
     assert_eq!(
         filtered.into_keys().collect::<Vec<_>>(),
         ["Build_0", "CustomA", "extra"]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_core_env_is_case_insensitive_and_includes_system_vars() {
+    let policy = Environment {
+        inherit: Some("core".into()),
+        set: BTreeMap::from([("Path".into(), serde_json::json!(r"C:\Bin"))]),
+        ..Default::default()
+    };
+    let values = [
+        ("Path", r"C:\Windows"),
+        ("SystemRoot", r"C:\Windows"),
+        ("USERPROFILE", r"C:\Users\demo"),
+        ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+        ("CUSTOM_SECRET", "hidden"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+    .collect();
+    let filtered = policy.apply(values).unwrap();
+    assert_eq!(filtered[std::ffi::OsStr::new("Path")], r"C:\Bin");
+    assert!(filtered.contains_key(std::ffi::OsStr::new("SystemRoot")));
+    assert!(filtered.contains_key(std::ffi::OsStr::new("USERPROFILE")));
+    assert!(filtered.contains_key(std::ffi::OsStr::new("ComSpec")));
+    assert!(!filtered.contains_key(std::ffi::OsStr::new("CUSTOM_SECRET")));
+    assert_eq!(
+        normalize_win_dir(Path::new(r"C:\Windows\System32\")),
+        normalize_win_dir(Path::new(r"C:/Windows/System32"))
     );
 }

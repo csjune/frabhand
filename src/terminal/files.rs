@@ -8,15 +8,16 @@ fn allowed(name: &str) -> bool {
 
 pub(super) fn file_matches(cwd: &Path, home: &Path, query: &str) -> Vec<String> {
     let query: String = query.to_lowercase().chars().take(120).collect();
-    let extra = crate::interactive::folders::list(home, cwd);
-    let home = home.canonicalize().ok();
-    let mut queue = VecDeque::from([(cwd.to_owned(), 0, false)]);
+    let cwd = frabhand::platform::strip_verbatim(cwd.to_owned());
+    let extra = crate::interactive::folders::list(home, &cwd);
+    let home = frabhand::platform::canonicalize(home).ok();
+    let mut queue = VecDeque::from([(cwd.clone(), 0, false)]);
     for folder in extra {
         let path = std::path::PathBuf::from(folder);
         if path != cwd
             && !home.as_ref().is_some_and(|h| path.starts_with(h))
             && path.is_dir()
-            && path.canonicalize().as_ref().ok() == Some(&path)
+            && frabhand::platform::canonicalize(&path).as_ref().ok() == Some(&path)
         {
             queue.push_back((path, 0, true));
         }
@@ -45,7 +46,7 @@ pub(super) fn file_matches(cwd: &Path, home: &Path, query: &str) -> Vec<String> 
                     let display = if outside {
                         Some(path.as_path())
                     } else {
-                        path.strip_prefix(cwd).ok()
+                        path.strip_prefix(&cwd).ok()
                     };
                     if let Some(relative) = display.and_then(Path::to_str)
                         && !relative.contains(char::is_control)
@@ -74,7 +75,7 @@ mod tests {
     #[test]
     fn file_menu_is_shallow_first_bounded_and_never_enters_the_profile() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = frabhand::platform::canonicalize(tmp.path()).unwrap();
         let home = root.join("profile");
         for name in [
             "target",
@@ -129,7 +130,7 @@ fn additional_roots_are_project_local_and_never_follow_a_replaced_directory() {
     use crate::interactive::folders::{change, list};
     use std::fs;
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = frabhand::platform::canonicalize(tmp.path()).unwrap();
     let home = base.join("home");
     let cwd = base.join("project");
     let extra = base.join("shared files");

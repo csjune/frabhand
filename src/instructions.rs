@@ -75,9 +75,11 @@ pub fn project_files(home: &Path, cwd: &Path, root: &Path) -> Result<Vec<PathBuf
     } else if settings.is_ok() {
         names.push("CLAUDE.md");
     }
+    let cwd = crate::platform::strip_verbatim(cwd.to_owned());
+    let root = crate::platform::strip_verbatim(root.to_owned());
     let mut files: Vec<_> = cwd
         .ancestors()
-        .take_while(|dir| dir.starts_with(root))
+        .take_while(|dir| dir.starts_with(&root))
         .filter_map(|dir| {
             names
                 .iter()
@@ -152,4 +154,31 @@ pub fn user_text(text: &str) -> &str {
         return message;
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn project_files_finds_agents_md_inside_git_repo_and_subdirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::platform::canonicalize(tmp.path()).unwrap();
+        let home = repo.join("home");
+        let sub = repo.join("nested").join("dir");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let init = Command::new("git").arg("init").current_dir(&repo).output();
+        let Ok(init) = init else { return };
+        if !init.status.success() {
+            return;
+        }
+        fs::write(repo.join("AGENTS.md"), "repo rules").unwrap();
+        fs::write(sub.join("AGENTS.md"), "sub rules").unwrap();
+        let root = commands::git_root(&sub).expect("git root inside initialized repo");
+        assert_eq!(root, repo);
+        let found = project_files(&home, &sub, &root).unwrap();
+        assert_eq!(found, vec![repo.join("AGENTS.md"), sub.join("AGENTS.md")]);
+    }
 }

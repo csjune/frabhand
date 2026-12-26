@@ -122,8 +122,12 @@ pub(crate) fn report(
         "{servers} (/mcp) · {skills} skill{} (/skills)",
         plural(skills)
     );
-    let path = std::env::home_dir()
-        .and_then(|root| dir.strip_prefix(root).ok())
+    let dir = frabhand::platform::strip_verbatim(dir.to_owned());
+    let path = frabhand::platform::home_dir()
+        .and_then(|root| {
+            let root = frabhand::platform::canonicalize(&root).unwrap_or(root);
+            dir.strip_prefix(root).ok().map(Path::to_owned)
+        })
         .map_or_else(
             || dir.display().to_string(),
             |relative| format!("~/{}", relative.display()),

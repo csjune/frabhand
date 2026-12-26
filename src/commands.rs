@@ -45,14 +45,18 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     let path = std::str::from_utf8(&output.stdout)
         .ok()?
         .trim_end_matches(['\r', '\n']);
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    if path.is_empty() {
+        return None;
+    }
+    let root = PathBuf::from(path);
+    Some(crate::platform::canonicalize(&root).unwrap_or(root))
 }
 
 fn bases(cwd: &Path, project: bool) -> Vec<PathBuf> {
     if !project {
         return Vec::new();
     }
-    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let cwd = crate::platform::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
     let mut dirs = Vec::new();
     if let Some(root) = git_root(&cwd).filter(|root| root != &cwd) {
         dirs.push(root);
@@ -62,11 +66,7 @@ fn bases(cwd: &Path, project: bool) -> Vec<PathBuf> {
 }
 
 pub fn skill_dirs(home: &Path, cwd: &Path, project: bool) -> Vec<PathBuf> {
-    let personal = ["HOME", "USERPROFILE"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .find(|p| !p.is_empty())
-        .map(PathBuf::from);
+    let personal = crate::platform::home_dir();
     let mut dirs = Vec::new();
     if let Some(user) = &personal
         && crate::config::default_home().ok().as_deref() == Some(home)
@@ -74,7 +74,7 @@ pub fn skill_dirs(home: &Path, cwd: &Path, project: bool) -> Vec<PathBuf> {
         dirs.push(user.join(".agents/skills"));
     }
     dirs.push(home.join("skills"));
-    let personal = personal.and_then(|p| p.canonicalize().ok());
+    let personal = personal.and_then(|p| crate::platform::canonicalize(&p).ok());
     for base in bases(cwd, project) {
         if Some(&base) == personal.as_ref() {
             continue;

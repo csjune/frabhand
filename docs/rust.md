@@ -466,8 +466,7 @@ Turning it off prevents further requests, but cannot cancel a redemption already
 | Editor integration | Persistent editor-supplied MCP subprocesses require Unix |
 
 Offline tests exercise providers, OAuth/PKCE, token rotation and MCP via loopback servers, without validating live
-sign-ins or endpoints. Rust CI runs the tests on Linux and macOS and checks compilation on Windows without running
-the agent there.
+sign-ins or endpoints. Rust CI runs the offline test suite on Linux, macOS and Windows.
 
 ## Profiles and migration
 
